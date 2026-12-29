@@ -16,6 +16,7 @@ use crate::audio::{decode_file_to_16k_mono, Recorder};
 use crate::inference::{SenseVoiceConfig, SenseVoiceEngine};
 use crate::state::{AudioClipItem, ClipSource, CpuSafeTrainConfig, WizardStage};
 use crate::trainer::dataset_export::export_dataset;
+use crate::trainer::package::export_model_package;
 use crate::trainer::process_mgr::{parse_train_line, TrainEvent, TrainingProcess};
 
 use super::model::AppModel;
@@ -1218,9 +1219,46 @@ impl Worker {
     }
 
     fn export_package(&mut self, dir: Option<PathBuf>) {
-        // Implemented in T14; placeholder keeps UI responsive until then.
-        let _ = dir;
-        self.update(|m| m.status = "导出模块准备中".into());
+        let running = self.model.lock().unwrap().export.running;
+        if running {
+            return;
+        }
+        let out_dir = dir.unwrap_or_else(|| self.project_dir.join("deliverable"));
+        self.update(|m| {
+            m.export.running = true;
+            m.export.last_summary.clear();
+            m.error = None;
+            m.status = format!("正在打包离线模型包到 {} …", out_dir.display());
+        });
+        let result = export_model_package(&self.project_dir, &out_dir);
+        match result {
+            Ok(summary) => {
+                let summary_text = summary.summary_text();
+                let dir_string = out_dir.to_string_lossy().to_string();
+                self.update(|m| {
+                    m.export.running = false;
+                    m.export.last_dir = dir_string.clone();
+                    m.export.last_summary = summary_text.clone();
+                    m.manifest.stage = WizardStage::Exported {
+                        export_dir: dir_string.clone(),
+                    };
+                    let _ = m.save();
+                    m.status = format!(
+                        "离线模型包导出成功，MD5/大小完整性校验通过：{}",
+                        out_dir.display()
+                    );
+                });
+                // Open the folder automatically only in the real GUI session.
+                if self.hwnd.load(Ordering::SeqCst) != 0 {
+                    crate::ui::controller::open_folder(&out_dir);
+                }
+            }
+            Err(e) => self.update(|m| {
+                m.export.running = false;
+                m.error = Some(format!("导出模型包失败: {e}"));
+                m.status = "导出失败".into();
+            }),
+        }
     }
 
     fn toggle_auto_sleep(&mut self) {
@@ -1467,6 +1505,49 @@ mod tests {
             assert!(!m.ab.source_label.is_empty());
             assert!(!m.ab.is_accepted);
         }
+        handle.shutdown();
+        std::env::remove_var("SVAS_DRY_RUN");
+    }
+
+    #[test]
+    fn export_package_creates_verified_deliverable_and_marks_exported() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SVAS_DRY_RUN", "1");
+        std::env::remove_var("SVAS_DEMO_DELAY_MS");
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_verified_clips(dir.path(), 10);
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::StartTraining);
+        assert!(wait_until(&model, Duration::from_secs(30), |m| {
+            m.training.export_done || m.training.error.is_some()
+        }));
+        let out = dir.path().join("delivery_out");
+        handle.send(AppCommand::ExportPackage {
+            dir: Some(out.clone()),
+        });
+        let done = wait_until(&model, Duration::from_secs(10), |m| {
+            !m.export.running && !m.export.last_summary.is_empty()
+        });
+        {
+            let m = model.lock().unwrap();
+            assert!(
+                done,
+                "status={} error={:?}",
+                m.status, m.error
+            );
+            assert_eq!(m.export.last_dir, out.to_string_lossy());
+            assert!(m.export.last_summary.contains("完整性校验通过"));
+            match &m.manifest.stage {
+                WizardStage::Exported { export_dir } => assert_eq!(export_dir, &out.to_string_lossy()),
+                other => panic!("unexpected stage {other:?}"),
+            }
+        }
+        for name in ["model_quant.onnx", "tokens.txt", "am.mvn", "README_DEPLOY.txt"] {
+            assert!(out.join(name).exists(), "missing {name}");
+        }
+        let reloaded = AppModel::load(&project).unwrap();
+        assert!(matches!(reloaded.manifest.stage, WizardStage::Exported { .. }));
         handle.shutdown();
         std::env::remove_var("SVAS_DRY_RUN");
     }
