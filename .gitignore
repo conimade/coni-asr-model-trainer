@@ -1,0 +1,16 @@
+/target
+/binary
+**/__pycache__/
+*.pyc
+.venv/
+# Runtime user data (never commit personal recordings / models)
+/project.json
+/project.json.tmp
+/wavs/
+/dataset/
+/exports/
+/models/*.onnx
+/models/sensevoice-small/*
+/python_worker/runtime/
+/python_worker/python.exe
+*.log

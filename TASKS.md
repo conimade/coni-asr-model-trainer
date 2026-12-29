@@ -14,7 +14,7 @@
 
 ## 阶段一：工程骨架、持久化状态机与原生窗口基座
 
-- [ ] **T01：初始化 Rust 工程与核心依赖配置**
+- [x] **T01：初始化 Rust 工程与核心依赖配置**
   - **目标**：创建 Cargo 项目，配置 `native-shell`、`tokio`、`cpal`、`rubato`、`hound`、`ort`、`serde`、`serde_json` 等依赖，建立 `src/{state,audio,inference,trainer,ui}` 与 `python_worker/` 目录结构。
   - **验收标准**：`cargo check` 在 Windows MSVC 目标下零错误通过。
 
