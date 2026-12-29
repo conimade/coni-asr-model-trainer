@@ -224,7 +224,6 @@ impl TrainingProcess {
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -497,7 +496,7 @@ mod tests {
         let wav = root.join("a.wav");
         crate::audio::write_wav_16k(&wav, &vec![0.0f32; 16000]).unwrap();
         let lines: Vec<String> = (1..=9)
-            .map(|i| format!("clip_{i:04}: {}", wav.display()))
+            .map(|i| format!("clip_{i:04} {}", wav.display()))
             .collect();
         let texts: Vec<String> = (1..=9).map(|i| format!("clip_{i:04} 文本{i}")).collect();
         std::fs::write(ds.join("train_wav.scp"), lines.join("\n") + "\n").unwrap();

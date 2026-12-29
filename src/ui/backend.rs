@@ -9,13 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 
 use crate::audio::vad::{export_clips_to_wavs, VadConfig, VadEngine};
 use crate::audio::{decode_file_to_16k_mono, Recorder};
 use crate::inference::{SenseVoiceConfig, SenseVoiceEngine};
-use crate::state::{AudioClipItem, ClipSource, WizardStage};
+use crate::state::{AudioClipItem, ClipSource, CpuSafeTrainConfig, WizardStage};
 use crate::trainer::dataset_export::export_dataset;
-use crate::trainer::process_mgr::TrainingProcess;
+use crate::trainer::process_mgr::{parse_train_line, TrainEvent, TrainingProcess};
 
 use super::model::AppModel;
 use super::shell_window::WM_APP_STATE_UPDATED;
@@ -68,6 +69,7 @@ impl BackendHandle {
                 vad: None,
                 engine: None,
                 training: None,
+                training_stop: None,
                 recording_source: ClipSource::PromptRead,
                 recording_prompt: String::new(),
             };
@@ -103,9 +105,380 @@ pub struct Worker {
     recorder: Option<Recorder>,
     vad: Option<VadEngine>,
     engine: Option<SenseVoiceEngine>,
+    /// Kept for legacy field compatibility; the actual supervised process lives
+    /// inside the spawned training pipeline task.
     training: Option<TrainingProcess>,
+    training_stop: Option<oneshot::Sender<()>>,
     recording_source: ClipSource,
     recording_prompt: String,
+}
+
+fn notify_hwnd(hwnd: &AtomicIsize) {
+    let h = hwnd.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                h as _,
+                WM_APP_STATE_UPDATED,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+fn update_shared(model: &Arc<Mutex<AppModel>>, hwnd: &AtomicIsize, f: impl FnOnce(&mut AppModel)) {
+    {
+        let mut m = model.lock().unwrap();
+        f(&mut m);
+    }
+    notify_hwnd(hwnd);
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn has_checkpoint(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("checkpoint-")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Async training -> INT8 export pipeline. Communicates exclusively through
+/// the shared [`AppModel`] and the Python worker stdout protocol.
+#[allow(clippy::too_many_arguments)]
+async fn run_training_pipeline(
+    project_dir: PathBuf,
+    model: Arc<Mutex<AppModel>>,
+    hwnd: Arc<AtomicIsize>,
+    config: CpuSafeTrainConfig,
+    epochs: u32,
+    dataset_dir: PathBuf,
+    dry_run: bool,
+    demo_delay_ms: u64,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    let train_out = project_dir.join("train_output");
+    std::fs::create_dir_all(&train_out).ok();
+    let resume = has_checkpoint(&train_out);
+    let threads = config.max_threads.max(1);
+
+    let spawned = TrainingProcess::spawn_finetune(
+        &project_dir,
+        &dataset_dir,
+        &train_out,
+        &config.base_model,
+        epochs,
+        threads,
+        resume,
+        dry_run,
+        demo_delay_ms,
+    );
+    let mut proc = match spawned {
+        Ok(p) => p,
+        Err(e) => {
+            update_shared(&model, &hwnd, |m| {
+                m.training.running = false;
+                m.training.error = Some(e.to_string());
+                m.error = Some(format!("无法启动训练进程: {e}"));
+                m.status = "训练启动失败".into();
+            });
+            return;
+        }
+    };
+
+    update_shared(&model, &hwnd, |m| {
+        m.status = format!(
+            "训练进程已启动（PID {}，{} 线程 CPU 限制{}）",
+            proc.pid,
+            threads,
+            if dry_run { "，dry-run 模式" } else { "" }
+        );
+    });
+
+    let mut last_error: Option<String> = None;
+    let mut stopped = false;
+    let mut done_event = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop_rx => {
+                stopped = true;
+                break;
+            }
+            line = proc.next_line() => {
+                match line {
+                    Ok(Some(text)) => {
+                        if let Some(ev) = parse_train_line(&text) {
+                            match ev {
+                                TrainEvent::Progress { epoch, total_epochs, step, total_steps, loss } => {
+                                    update_shared(&model, &hwnd, |m| {
+                                        m.training.epoch = epoch;
+                                        m.training.total_epochs = total_epochs.max(epochs);
+                                        m.training.step = step;
+                                        m.training.total_steps = total_steps;
+                                        m.training.loss = Some(loss);
+                                        let log = format!(
+                                            "Epoch {}/{}  Step {}/{}  Loss {:.4}",
+                                            epoch, total_epochs, step, total_steps, loss
+                                        );
+                                        if m.training.log_lines.last().map(|s| s.as_str()) != Some(log.as_str()) {
+                                            m.training.log_lines.push(log);
+                                            if m.training.log_lines.len() > 500 {
+                                                let overflow = m.training.log_lines.len() - 500;
+                                                m.training.log_lines.drain(0..overflow);
+                                            }
+                                        }
+                                        if let WizardStage::FineTuning {
+                                            current_epoch,
+                                            total_epochs: te,
+                                            current_step,
+                                            total_steps: ts,
+                                            last_loss,
+                                            ..
+                                        } = &mut m.manifest.stage {
+                                            *current_epoch = epoch;
+                                            *te = total_epochs.max(epochs);
+                                            *current_step = step;
+                                            *ts = total_steps;
+                                            *last_loss = Some(loss);
+                                        }
+                                        m.status = format!(
+                                            "正在训练：Epoch {}/{}  Step {}/{}  Loss {:.4}",
+                                            epoch, total_epochs, step, total_steps, loss
+                                        );
+                                    });
+                                }
+                                TrainEvent::Error(e) => {
+                                    last_error = Some(e.clone());
+                                    update_shared(&model, &hwnd, |m| {
+                                        m.training.log_lines.push(format!("[ERROR] {e}"));
+                                    });
+                                }
+                                TrainEvent::Warn(w) | TrainEvent::Info(w) => {
+                                    update_shared(&model, &hwnd, |m| {
+                                        m.training.log_lines.push(format!("[INFO] {w}"));
+                                        if m.training.log_lines.len() > 500 {
+                                            m.training.log_lines.remove(0);
+                                        }
+                                    });
+                                }
+                                TrainEvent::Done(_) => {
+                                    done_event = true;
+                                }
+                                TrainEvent::Raw(r) if r.starts_with("[TRAIN]") || r.starts_with("[CHECKPOINT]") => {
+                                    update_shared(&model, &hwnd, |m| {
+                                        m.training.log_lines.push(r);
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        last_error = Some(format!("读取训练输出失败: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if stopped {
+        let kill_res = proc.terminate().await;
+        update_shared(&model, &hwnd, |m| {
+            m.training.running = false;
+            m.training.paused = true;
+            m.training.export_running = false;
+            m.status = match kill_res {
+                Ok(_) => "已安全停止训练：子进程已终止并释放内存（可从断点续训）".into(),
+                Err(e) => format!("训练已停止（{}）", e),
+            };
+        });
+        return;
+    }
+
+    let status = proc.wait().await;
+    match status {
+        Ok(st) if st.success() && last_error.is_none() && done_event => {}
+        Ok(st) => {
+            let msg = last_error.unwrap_or_else(|| format!("训练进程退出码 {:?}", st.code()));
+            update_shared(&model, &hwnd, |m| {
+                m.training.running = false;
+                m.training.error = Some(msg.clone());
+                m.error = Some(format!("训练失败: {msg}"));
+                m.status = "训练失败".into();
+            });
+            return;
+        }
+        Err(e) => {
+            update_shared(&model, &hwnd, |m| {
+                m.training.running = false;
+                m.training.error = Some(e.to_string());
+                m.error = Some(format!("训练进程异常: {e}"));
+            });
+            return;
+        }
+    }
+
+    // ---- Export phase ----
+    let export_path = project_dir.join("exports").join("model_quant.onnx");
+    let base_dir = sensevoice_model_dir(&project_dir);
+    let tokens = base_dir.join("tokens.txt");
+    let mvn = base_dir.join("am.mvn");
+    update_shared(&model, &hwnd, |m| {
+        m.training.export_running = true;
+        m.training.paused = false;
+        m.status = "训练完成，正在合并 LoRA 并导出 INT8 ONNX…".into();
+    });
+    let spawned = TrainingProcess::spawn_export(
+        &project_dir,
+        &train_out,
+        &export_path,
+        &config.base_model,
+        if tokens.exists() { Some(tokens.as_path()) } else { None },
+        if mvn.exists() { Some(mvn.as_path()) } else { None },
+        threads,
+        dry_run,
+    );
+    let mut exp = match spawned {
+        Ok(p) => p,
+        Err(e) => {
+            update_shared(&model, &hwnd, |m| {
+                m.training.running = false;
+                m.training.export_running = false;
+                m.training.error = Some(e.to_string());
+                m.error = Some(format!("导出启动失败: {e}"));
+            });
+            return;
+        }
+    };
+    let mut export_ok = false;
+    let mut export_path_from_worker: Option<String> = None;
+    let mut export_err: Option<String> = None;
+    let mut export_stopped = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop_rx => {
+                export_stopped = true;
+                break;
+            }
+            line = exp.next_line() => {
+                match line {
+                    Ok(Some(text)) => {
+                        if let Some(ev) = parse_train_line(&text) {
+                            match ev {
+                                TrainEvent::ExportSuccess(p) => {
+                                    export_ok = true;
+                                    export_path_from_worker = Some(p);
+                                }
+                                TrainEvent::Export { path, size, md5, .. } => {
+                                    export_path_from_worker = Some(path);
+                                    update_shared(&model, &hwnd, |m| {
+                                        m.training.log_lines.push(format!(
+                                            "[EXPORT] size={} md5={}", size, md5
+                                        ));
+                                    });
+                                }
+                                TrainEvent::Error(e) => export_err = Some(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        export_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if export_stopped {
+        let _ = exp.terminate().await;
+        update_shared(&model, &hwnd, |m| {
+            m.training.running = false;
+            m.training.export_running = false;
+            m.training.paused = true;
+            m.status = "已停止导出进程".into();
+        });
+        return;
+    }
+    let exp_status = exp.wait().await;
+    let export_exe_ok = matches!(&exp_status, Ok(s) if s.success());
+    let final_path = export_path_from_worker
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| export_path.clone());
+    if !export_ok || !export_exe_ok || !final_path.exists() || export_err.is_some() {
+        let msg = export_err.unwrap_or_else(|| {
+            format!(
+                "导出失败（退出码 {:?}，产物存在={}）",
+                exp_status.as_ref().ok().and_then(|s| s.code()),
+                final_path.exists()
+            )
+        });
+        update_shared(&model, &hwnd, |m| {
+            m.training.running = false;
+            m.training.export_running = false;
+            m.training.error = Some(msg.clone());
+            m.error = Some(format!("导出失败: {msg}"));
+            m.status = "训练已完成，但 ONNX 导出失败".into();
+        });
+        return;
+    }
+
+    let mut sleep_after = false;
+    update_shared(&model, &hwnd, |m| {
+        m.training.running = false;
+        m.training.export_running = false;
+        m.training.export_done = true;
+        m.training.error = None;
+        m.error = None;
+        let (ep, sp, loss) = (m.training.epoch, m.training.step, m.training.loss);
+        if let WizardStage::FineTuning {
+            current_epoch,
+            total_epochs,
+            current_step,
+            total_steps,
+            last_loss,
+            is_completed,
+        } = &mut m.manifest.stage
+        {
+            *current_epoch = ep.max(epochs);
+            *total_epochs = (*total_epochs).max(epochs);
+            *current_step = sp;
+            *total_steps = m.training.total_steps;
+            *last_loss = loss;
+            *is_completed = true;
+        }
+        let _ = m.save();
+        m.status = format!(
+            "训练与 INT8 导出完成：{}（已解锁进入 Stage 4 AB 验收）",
+            final_path.display()
+        );
+        sleep_after = m.manifest.train_config.auto_sleep_after_training;
+    });
+
+    if sleep_after {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("rundll32.exe")
+                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                .spawn();
+        }
+    }
 }
 
 /// Locate SenseVoice model files inside `<project_dir>/models/sensevoice-small/`.
@@ -237,14 +610,17 @@ impl Worker {
             AppCommand::DraftPendingClips => self.draft_pending_clips(),
             AppCommand::PlayClip(_) => { /* handled on UI thread via PlaySoundW */ }
             AppCommand::RunAb => self.run_ab(),
-            AppCommand::StartTraining => { self.update(|m| m.status = "训练模块准备中".into()); }
-            AppCommand::StopTraining => {}
+            AppCommand::StartTraining => self.start_training(),
+            AppCommand::StopTraining => self.stop_training(),
             AppCommand::ToggleAutoSleep => self.toggle_auto_sleep(),
-            AppCommand::ExportPackage { .. } => { self.update(|m| m.status = "导出模块准备中".into()); }
+            AppCommand::ExportPackage { dir } => self.export_package(dir),
             AppCommand::BackToStage1 => self.back_to_stage1(),
             AppCommand::Shutdown => {
                 if let Some(rec) = self.recorder.take() {
                     let _ = rec.stop();
+                }
+                if let Some(tx) = self.training_stop.take() {
+                    let _ = tx.send(());
                 }
                 self.unload_engine();
             }
@@ -647,6 +1023,106 @@ impl Worker {
         }
     }
 
+    /// Start the isolated training -> export pipeline. Unloads the ONNX
+    /// inference engine first so the CPU/RAM budget is reserved for training.
+    fn start_training(&mut self) {
+        let already_running = {
+            let m = self.model.lock().unwrap();
+            m.training.running || self.training_stop.is_some()
+        };
+        if already_running {
+            return;
+        }
+        // Critical: release SenseVoice ONNX session memory before training.
+        self.unload_engine();
+
+        let (config, epochs) = {
+            let mut m = self.model.lock().unwrap();
+            let epochs = m.manifest.train_config.num_train_epochs.max(1);
+            m.training.running = true;
+            m.training.paused = false;
+            m.training.epoch = 0;
+            m.training.total_epochs = epochs;
+            m.training.step = 0;
+            m.training.total_steps = 0;
+            m.training.loss = None;
+            m.training.log_lines.clear();
+            m.training.export_running = false;
+            m.training.export_done = false;
+            m.training.error = None;
+            m.error = None;
+            m.manifest.stage = WizardStage::FineTuning {
+                current_epoch: 0,
+                total_epochs: epochs,
+                current_step: 0,
+                total_steps: 0,
+                last_loss: None,
+                is_completed: false,
+            };
+            let _ = m.save();
+            m.status = "正在导出训练/验证集清单…".into();
+            (m.manifest.train_config.clone(), epochs)
+        };
+
+        let dataset_dir = match export_dataset(&self.project_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.update(|m| {
+                    m.training.running = false;
+                    m.training.error = Some(e.to_string());
+                    m.error = Some(format!("导出训练集失败: {e}"));
+                    m.status = "训练未启动".into();
+                });
+                return;
+            }
+        };
+
+        let dry_run = env_flag("SVAS_DRY_RUN");
+        let demo_delay_ms = std::env::var("SVAS_DEMO_DELAY_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (tx, rx) = oneshot::channel();
+        self.training_stop = Some(tx);
+        self.update(|m| {
+            m.status = "正在启动 Python 训练进程…".into();
+        });
+        let project_dir = self.project_dir.clone();
+        let model = self.model.clone();
+        let hwnd = self.hwnd.clone();
+        tokio::spawn(async move {
+            run_training_pipeline(
+                project_dir,
+                model,
+                hwnd,
+                config,
+                epochs,
+                dataset_dir,
+                dry_run,
+                demo_delay_ms,
+                rx,
+            )
+            .await;
+        });
+    }
+
+    fn stop_training(&mut self) {
+        if let Some(tx) = self.training_stop.take() {
+            let _ = tx.send(());
+            self.update(|m| {
+                m.status = "正在安全停止训练进程…".into();
+            });
+        } else {
+            self.update(|m| m.status = "当前没有正在运行的训练进程".into());
+        }
+    }
+
+    fn export_package(&mut self, dir: Option<PathBuf>) {
+        // Implemented in T14; placeholder keeps UI responsive until then.
+        let _ = dir;
+        self.update(|m| m.status = "导出模块准备中".into());
+    }
+
     fn toggle_auto_sleep(&mut self) {
         let mut m = self.model.lock().unwrap();
         m.manifest.train_config.auto_sleep_after_training =
@@ -781,5 +1257,108 @@ mod tests {
             assert!(m.manifest.clips.iter().any(|c| c.text.contains("占位初稿") || c.text.contains("手动")));
         }
         handle.shutdown();
+    }
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn project_with_verified_clips(dir: &Path, n: usize) -> PathBuf {
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join("wavs")).unwrap();
+        let mut model = AppModel::load(&project).unwrap();
+        for i in 1..=n {
+            let id = format!("clip_{:04}", i);
+            let rel = format!("wavs/{id}.wav");
+            crate::audio::write_wav_16k(&project.join(&rel), &vec![0.05f32; 1600]).unwrap();
+            model.manifest.clips.push(AudioClipItem {
+                id,
+                wav_rel_path: rel,
+                duration_ms: 1000,
+                text: format!("测试文本{i}"),
+                source: ClipSource::PromptRead,
+                is_verified: true,
+                is_discarded: false,
+                created_at_ts: 0,
+            });
+        }
+        model.manifest.train_config.num_train_epochs = 2;
+        model.save().unwrap();
+        project
+    }
+
+    #[test]
+    fn start_training_dry_run_exports_and_unlocks_stage4() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SVAS_DRY_RUN", "1");
+        std::env::remove_var("SVAS_DEMO_DELAY_MS");
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_verified_clips(dir.path(), 10);
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::StartTraining);
+        let finished = wait_until(&model, Duration::from_secs(30), |m| {
+            m.training.export_done || m.training.error.is_some()
+        });
+        {
+            let m = model.lock().unwrap();
+            assert!(
+                finished,
+                "status={} error={:?} train_error={:?}",
+                m.status, m.error, m.training.error
+            );
+            assert!(m.training.export_done, "status={} err={:?}", m.status, m.training.error);
+            assert!(!m.training.running);
+            assert!(m.training.epoch >= 1);
+            assert!(m.training.step >= 1);
+            assert!(m.training.loss.is_some());
+            assert!(!m.training.log_lines.is_empty());
+            match &m.manifest.stage {
+                WizardStage::FineTuning { is_completed, .. } => assert!(*is_completed),
+                other => panic!("unexpected stage: {other:?}"),
+            }
+        }
+        assert!(project.join("dataset").join("train_wav.scp").exists());
+        assert!(project.join("train_output").join("train_done.json").exists());
+        assert!(project.join("exports").join("model_quant.onnx").exists());
+        // persisted manifest unlocks the Stage 3 -> Stage 4 gate
+        let reloaded = AppModel::load(&project).unwrap();
+        assert!(reloaded.manifest.stage.can_proceed());
+        handle.shutdown();
+        std::env::remove_var("SVAS_DRY_RUN");
+    }
+
+    #[test]
+    fn stop_training_kills_process_within_two_seconds() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SVAS_DRY_RUN", "1");
+        std::env::set_var("SVAS_DEMO_DELAY_MS", "400");
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_verified_clips(dir.path(), 10);
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        {
+            let mut m = model.lock().unwrap();
+            m.manifest.train_config.num_train_epochs = 5;
+        }
+        // persist epochs so start_training picks them up
+        model.lock().unwrap().save().unwrap();
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::StartTraining);
+        let started = wait_until(&model, Duration::from_secs(10), |m| {
+            m.training.running && m.training.step >= 1
+        });
+        assert!(started, "training did not start");
+        let t0 = std::time::Instant::now();
+        handle.send(AppCommand::StopTraining);
+        let stopped = wait_until(&model, Duration::from_secs(5), |m| !m.training.running);
+        let elapsed = t0.elapsed();
+        {
+            let m = model.lock().unwrap();
+            assert!(stopped, "status={} err={:?}", m.status, m.error);
+            assert!(elapsed < Duration::from_millis(2000), "stop took {elapsed:?}");
+            assert!(m.training.paused || m.status.contains("安全停止"), "status={}", m.status);
+            assert!(!m.training.export_done);
+        }
+        handle.shutdown();
+        std::env::remove_var("SVAS_DEMO_DELAY_MS");
+        std::env::remove_var("SVAS_DRY_RUN");
     }
 }

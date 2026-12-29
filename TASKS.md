@@ -66,7 +66,7 @@
   - **目标**：编写 `run_finetune.py`（调用 `sensevoice2jsonl` 生成 `.jsonl`，配置 `LoRA rank=8`、`batch_size=1`、`gradient_accumulation_steps=8`、`num_workers=0` 进行微调并支持 Checkpoint 断点续训）与 `export_int8_onnx.py`（合并 LoRA 权重并量化输出 `model_quant.onnx`）。
   - **验收标准**：在 16GB 纯 CPU 环境下运行 50 条样本测试集，峰值内存占用 `< 8.5GB`，顺利产出约 240MB 的 `model_quant.onnx`。
 
-- [ ] **T11：实现 Tokio 异步训练进程调度与安全控制（`src/trainer/process_mgr.rs`）**
+- [x] **T11：实现 Tokio 异步训练进程调度与安全控制（`src/trainer/process_mgr.rs`）**
   - **目标**：在启动训练前强制调用 `InferenceEngine::unload()`；通过 `tokio::process::Command` 注入 `OMP_NUM_THREADS=4` 拉起 `run_finetune.py`，异步按行读取输出解析 `Epoch`、`Step`、`Loss` 推送给 UI；支持「安全暂停/终止」强杀子进程回收内存。
   - **验收标准**：点击「安全停止」后 2 秒内 Python 子进程完全退出，任务管理器确认内存立即释放，系统保持流畅不卡顿。
 
