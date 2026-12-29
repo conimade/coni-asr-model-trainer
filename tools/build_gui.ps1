@@ -744,13 +744,17 @@ function Test-NsisAmd64Dir {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir 'makensis.exe'))) { return $false }
     $stubs = Join-Path $Dir 'Stubs'
     return ((Test-Path -LiteralPath (Join-Path $stubs 'lzma-amd64-unicode')) -or
-            (Test-Path -LiteralPath (Join-Path $stubs 'zlib-amd64-unicode')))
+            (Test-Path -LiteralPath (Join-Path $stubs 'zlib-amd64-unicode')) -or
+            (Test-Path -LiteralPath (Join-Path $stubs 'lzma-x86-unicode')) -or
+            (Test-Path -LiteralPath (Join-Path $stubs 'zlib-x86-unicode')))
 }
 
 function Get-NsisDir {
     $candidates = @()
     if ($env:CONIME_NSIS_DIR) { $candidates += $env:CONIME_NSIS_DIR }
+    if ($env:NSIS_DIR) { $candidates += $env:NSIS_DIR }
     if ($env:NSIS_MAKENSIS) { $candidates += (Split-Path -Parent $env:NSIS_MAKENSIS) }
+    $candidates += (Join-Path $script:Root 'tools\nsis')
     $candidates += (Join-Path $script:Root 'windows\build\tools\nsis')
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd -and $cmd.Source) { $candidates += (Split-Path -Parent $cmd.Source) }
@@ -765,8 +769,8 @@ function Get-NsisDir {
 
 function Test-NsisToolset {
     $nsis = Get-NsisDir
-    if ($nsis) { return @{ Ok = $true; Detail = ('已找到支持 amd64-unicode 的 NSIS：' + $nsis) } }
-    return @{ Ok = $false; Detail = '未找到支持 amd64-unicode 的 NSIS（negrutiu 构建，含 amd64 stubs）' }
+    if ($nsis) { return @{ Ok = $true; Detail = ('已找到支持 Unicode 的 NSIS：' + $nsis) } }
+    return @{ Ok = $false; Detail = '未找到支持 Unicode 的 NSIS 3.x（makensis.exe）' }
 }
 
 function Get-JavaMajorVersion {
@@ -1119,6 +1123,20 @@ function Get-RequiredDependencies {
                 Install-MsvcBuildTools -Ui $ui
             }
         }
+        $deps += @{
+            Id = 'nsis'
+            Name = 'NSIS 3（安装包编译器 makensis）'
+            Reason = 'scripts\build_release.ps1 调用 makensis 将发布目录打包为可交付的 NSIS 安装包（Setup.exe）。'
+            InstallDescription = '从 GitHub（negrutiu/nsis）下载 NSIS 3.13 amd64 构建，校验 SHA256 后静默解压到 windows\build\tools\nsis。'
+            Estimate = '约 1–2 分钟'
+            RequiresAdmin = $false
+            Manual = '安装 NSIS 3.x（https://nsis.sourceforge.io 或 negrutiu/nsis 构建），确保 makensis.exe 在 PATH 或 D:\soft\NSIS 等常见目录。'
+            Check = { Test-NsisToolset }
+            Install = {
+                param($ui)
+                Install-NsisToolset -Ui $ui
+            }
+        }
     }
 
     if ($IncludeAndroid) {
@@ -1288,7 +1306,7 @@ function Get-BuildJobs {
     param([string]$SelectedChoice)
     $jobs = @()
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '2') {
-        $jobs += @{ Id = 'windows'; Title = 'Windows（Release 便携包）'; OutputKind = 'exe' }
+        $jobs += @{ Id = 'windows'; Title = 'Windows（Release + NSIS 安装包）'; OutputKind = 'exe' }
     }
     if ($SelectedChoice -eq '1' -or $SelectedChoice -eq '3') {
         $jobs += @{ Id = 'android'; Title = 'Android（assembleDebug）'; OutputKind = 'apk' }
@@ -1336,12 +1354,21 @@ function Invoke-BuildJob {
     }
 }
 
+function Get-InstallerPath {
+    $distDir = Join-Path $script:Root 'dist'
+    $found = Get-ChildItem -LiteralPath $distDir -Filter 'SenseVoiceStudio-Setup-*.exe' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($found) { return $found.FullName }
+    return (Join-Path $distDir 'SenseVoiceStudio-Setup-1.0.0.exe')
+}
+
 function Get-BuildArtifacts {
     param([array]$Jobs)
     $artifacts = @()
     foreach ($job in $Jobs) {
         if ($job.Id -eq 'windows') {
             $artifacts += (Join-Path $script:Root 'dist\SenseVoiceStudio\sensevoice-studio.exe')
+            $artifacts += (Get-InstallerPath)
         } elseif ($job.Id -eq 'android') {
             $artifacts += (Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk')
         }
@@ -1372,6 +1399,11 @@ function Get-BuildResultDetails {
             if (Test-Path -LiteralPath $exe) {
                 $size = [Math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
                 $details += ('Windows 可执行文件: ' + $exe + ' (' + $size + ' MB)')
+            }
+            $installer = Get-InstallerPath
+            if (Test-Path -LiteralPath $installer) {
+                $size = [Math]::Round((Get-Item -LiteralPath $installer).Length / 1MB, 2)
+                $details += ('NSIS 安装包: ' + $installer + ' (' + $size + ' MB)')
             }
         } elseif ($job.Id -eq 'android') {
             $apk = Join-Path $script:Root 'app\build\outputs\apk\debug\app-debug.apk'

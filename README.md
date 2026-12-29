@@ -49,7 +49,9 @@ coni-asr-model-trainer/  (仓库根)
 ├─ scripts/
 │  ├─ fetch_models.ps1        aria2c/curl 断点续传下载模型 + 可选运行时
 │  ├─ setup_portable_python.ps1  构建便携嵌入式 Python 运行时
-│  └─ build_release.ps1       装配便携发布目录
+│  ├─ build_release.ps1       装配便携发布目录并调用 NSIS 打包
+│  ├─ build_installer.ps1     调用 makensis 生成安装包 Setup.exe
+│  └─ installer.nsi           NSIS 安装/卸载脚本
 ├─ tests/full_chain_regression.rs  全链路回归测试
 ├─ docs/PRD.md, docs/TECH_SPEC.md  需求与技术规范
 ├─ problems/                  问题分析与修复报告
@@ -106,21 +108,35 @@ cargo build --release --bin sensevoice-studio
 根目录 `build.cmd` 提供图形化一键构建（PowerShell 5.1 + WinForms）：
 
 - 双击运行：弹出目标选择窗口，可选 `1. 全部（Windows + Android）`、`2. Windows`、`3. Android`
-- 构建前自动检查依赖（Rust 工具链与目标、PowerShell 7、MSVC Build Tools、JDK 17+、Android SDK Command-line Tools / 许可 / SDK 组件），缺失时逐项确认并自动安装
+- 构建前自动检查依赖（Rust 工具链与目标、PowerShell 7、MSVC Build Tools、NSIS 3 `makensis`、JDK 17+、Android SDK Command-line Tools / 许可 / SDK 组件），缺失时逐项确认并自动安装
 - 命令行/CI：`build.cmd 1|2|3` 直接构建，`build.cmd 2 -CheckOnly` 仅检查环境（不弹窗、不安装）
-- Windows 目标调用 `scripts\build_release.ps1`，产物为 `dist\SenseVoiceStudio\sensevoice-studio.exe`；Android 目标调用 `gradlew.bat assembleDebug`（当前仓库尚未包含 Android/Gradle 工程时会明确报错退出）
+- Windows 目标调用 `scripts\build_release.ps1`，产物为便携目录 `dist\SenseVoiceStudio\sensevoice-studio.exe` 以及可直接交付用户的安装包 `dist\SenseVoiceStudio-Setup-<版本>.exe`；Android 目标调用 `gradlew.bat assembleDebug`（当前仓库尚未包含 Android/Gradle 工程时会明确报错退出）
 
-### 4. 便携发布包
+### 4. 便携发布包与 NSIS 安装包
 
 ```powershell
-# 仅装配 exe + python_worker 脚本
+# 装配 exe + python_worker 脚本，并自动调用 NSIS 生成安装包
 pwsh -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 # 如需把嵌入式 Python 运行时一并打入（需先运行 setup_portable_python.ps1）
 pwsh -ExecutionPolicy Bypass -File scripts\build_release.ps1 -IncludeRuntime
+
+# 仅装配便携目录、不生成安装包
+pwsh -ExecutionPolicy Bypass -File scripts\build_release.ps1 -SkipInstaller
+
+# 单独把已装配好的目录重新打成安装包（可加 -BuildRelease 先重新装配）
+pwsh -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+pwsh -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -BuildRelease
 ```
 
-产物位于 `dist\SenseVoiceStudio\`，目录结构：
+产物位于 `dist\`：便携目录 `dist\SenseVoiceStudio\` 与可交付用户的安装包 `dist\SenseVoiceStudio-Setup-<版本>.exe`（版本取自 `src/lib.rs` 的 `APP_VERSION`）。安装包基于 NSIS 3（`scripts\installer.nsi`）生成，脚本会自动查找 `NSIS_MAKENSIS` / `NSIS_DIR`、PATH、`tools\nsis`、`windows\build\tools\nsis`、`C:\Program Files (x86)\NSIS`、`D:\soft\NSIS` 等位置的 `makensis.exe`。安装包特性：
+
+- 按当前用户安装（无需管理员权限），默认安装到 `%LOCALAPPDATA%\Programs\SenseVoiceStudio`；
+- 创建开始菜单与桌面快捷方式，注册控制面板卸载项（`uninstall.exe`）；
+- 快捷方式默认以 `--project-dir "%USERPROFILE%\Documents\SenseVoiceStudio\project"` 启动，个人录音/模型/导出数据保存在“文档\SenseVoiceStudio\project”，卸载时保留用户数据；
+- 支持静默安装/卸载：`SenseVoiceStudio-Setup-1.0.0.exe /S`、`uninstall.exe /S`。
+
+便携目录结构：
 
 ```
 dist/SenseVoiceStudio/

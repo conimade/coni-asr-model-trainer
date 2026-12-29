@@ -93,3 +93,9 @@
 - [x] **T16：全链路低内存压力与异常恢复回归测试**
   - **目标**：在 16GB 内存 + i5-10310U 环境下模拟 45 分钟语料满载流程，测试中途关闭软件断点续录、校对中途退出恢复、训练中途暂停续训及磁盘空间不足异常处理。
   - **验收标准**：全流程无崩溃、无内存泄漏、无用户数据损坏。
+
+## 阶段六：安装包交付
+
+- [x] **T17：NSIS 安装包打包与一键构建集成**
+  - **目标**：将 `scripts\build_release.ps1` 装配好的便携目录（`sensevoice-studio.exe`、`python_worker\` 等）通过 NSIS 打成可交付用户的安装包 `dist\SenseVoiceStudio-Setup-<版本>.exe`；提供 `scripts\installer.nsi` 与 `scripts\build_installer.ps1`，集成到 `tools\build_gui.ps1`（环境检查/自动安装 NSIS、产物校验）并默认随发布构建生成。
+  - **验收标准**：运行 `scripts\build_release.ps1` 成功产出安装包；静默安装后程序文件、开始菜单快捷方式与卸载注册项齐全，静默卸载后安装目录、快捷方式与注册项清理干净。

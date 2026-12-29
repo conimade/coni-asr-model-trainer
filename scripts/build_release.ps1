@@ -6,6 +6,8 @@
   Builds `sensevoice-studio.exe` in release mode and copies it next to the
   `python_worker/` scripts (and the optional embedded `python_worker/runtime`)
   so the app launches the training worker purely via relative paths.
+  Then, unless -SkipInstaller is passed, packages the assembled folder into a
+  per-user NSIS installer at dist/SenseVoiceStudio-Setup-<version>.exe.
 
   The resulting folder layout:
     dist/SenseVoiceStudio/
@@ -17,6 +19,7 @@
         requirements.txt
         README.md
         runtime/            (optional, produced by scripts/setup_portable_python.ps1)
+    dist/SenseVoiceStudio-Setup-<version>.exe   (NSIS installer)
 
   Note: models/ (SenseVoice ONNX + silero_vad.onnx) are user-supplied assets and
   are NOT bundled automatically; place them under the project directory
@@ -24,12 +27,17 @@
 
 .EXAMPLE
   pwsh -ExecutionPolicy Bypass -File scripts\build_release.ps1
+
+.EXAMPLE
+  pwsh -ExecutionPolicy Bypass -File scripts\build_release.ps1 -SkipInstaller
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDir = (Join-Path $PSScriptRoot "..\dist\SenseVoiceStudio"),
     [switch]$SkipCargoBuild,
-    [switch]$IncludeRuntime
+    [switch]$IncludeRuntime,
+    [switch]$SkipInstaller,
+    [string]$MakensisPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -90,6 +98,15 @@ SenseVoice Personal Studio - 便携版启动说明
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $OutputDir "README_DEPLOY.txt"), $deployNote, $utf8NoBom)
     Write-Host "==> Release folder ready: $OutputDir" -ForegroundColor Green
+
+    if (-not $SkipInstaller) {
+        $installerScript = Join-Path $PSScriptRoot "build_installer.ps1"
+        $installerParams = @{ SourceDir = $OutputDir }
+        if ($MakensisPath) { $installerParams.MakensisPath = $MakensisPath }
+        & $installerScript @installerParams
+    } else {
+        Write-Host "Skipped NSIS installer (use -SkipInstaller only when a portable folder is enough)." -ForegroundColor Yellow
+    }
 } finally {
     Pop-Location
 }
