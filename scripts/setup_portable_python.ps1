@@ -39,13 +39,99 @@ function Write-Step([string]$msg) {
 
 $script:EffectiveProxy = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } elseif ($env:HTTP_PROXY) { $env:HTTP_PROXY } elseif ($env:ALL_PROXY) { $env:ALL_PROXY } else { "" }
 
-# Resumable, progress-showing download: aria2c > curl.exe > Invoke-WebRequest.
+# Locate aria2c, auto-installing it when missing (winget > choco > scoop > portable zip).
+function Resolve-Aria2Exe {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\aria2c.exe"),
+        (Join-Path $env:ProgramFiles "aria2\aria2c.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "aria2\aria2c.exe"),
+        (Join-Path $env:USERPROFILE "scoop\shims\aria2c.exe"),
+        (Join-Path $env:ChocolateyInstall "bin\aria2c.exe")
+    )
+    $find = {
+        $cmd = Get-Command aria2c -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+        foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
+        return $null
+    }
+    $exe = & $find
+    if ($exe) { return $exe }
+    Write-Host "aria2c not found — installing aria2 automatically..." -ForegroundColor Yellow
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "==> winget install aria2.aria2" -ForegroundColor Cyan
+            & winget install --id aria2.aria2 -e --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | ForEach-Object { Write-Host $_ }
+            try {
+                $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+                $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
+                $parts = @($machine, $user) | Where-Object { $_ }
+                if ($parts) { $env:Path = ($parts -join ";") }
+            } catch { }
+            $exe = & $find
+            if ($exe) { return $exe }
+        }
+        if (Get-Command choco -ErrorAction SilentlyContinue) {
+            & choco install aria2 -y --no-progress 2>&1 | ForEach-Object { Write-Host $_ }
+            $exe = & $find
+            if ($exe) { return $exe }
+        }
+        if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            & scoop install aria2 2>&1 | ForEach-Object { Write-Host $_ }
+            $exe = & $find
+            if ($exe) { return $exe }
+        }
+    } catch {
+        Write-Host "Package-manager install of aria2 failed: $_" -ForegroundColor Yellow
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
+    # Portable fallback: download official aria2 zip next to python_worker tools.
+    try {
+        $toolsDir = Join-Path (Split-Path -Parent $WorkerDir) "tools\aria2"
+        $tmpZip = Join-Path $env:TEMP "aria2-1.37.0-win-64bit-build1.zip"
+        $url = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+        if (-not (Test-Path $tmpZip)) {
+            if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                $c = @("-L", "--fail", "--retry", "5", "--retry-delay", "3", "--progress-bar", "-o", $tmpZip)
+                if ($script:EffectiveProxy) { $c += @("-x", $script:EffectiveProxy) }
+                $c += $url
+                & curl.exe @c
+                if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
+            } else {
+                if ($script:EffectiveProxy) { Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing -Proxy $script:EffectiveProxy }
+                else { Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing }
+            }
+        }
+        $tmpDir = Join-Path $env:TEMP ("aria2_extract_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force $tmpDir | Out-Null
+        try {
+            Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+            $exeFile = Get-ChildItem $tmpDir -Recurse -Filter "aria2c.exe" | Select-Object -First 1
+            if (-not $exeFile) { throw "aria2c.exe missing in archive" }
+            New-Item -ItemType Directory -Force $toolsDir | Out-Null
+            Copy-Item (Join-Path $exeFile.DirectoryName "*") $toolsDir -Recurse -Force
+            $portable = Join-Path $toolsDir "aria2c.exe"
+            if (Test-Path $portable) { return $portable }
+        } finally {
+            if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+        }
+    } catch {
+        Write-Host "Automatic aria2 install failed: $_" -ForegroundColor Yellow
+    }
+    return $null
+}
+
+# Resumable, progress-showing download: aria2c (auto-installed when missing)
+# > curl.exe > Invoke-WebRequest.
 function Invoke-Download([string]$url, [string]$dest) {
     if (Test-Path $dest) { return }
     $dir = Split-Path -Parent $dest
     $name = Split-Path -Leaf $dest
     New-Item -ItemType Directory -Force $dir | Out-Null
-    if (Get-Command aria2c -ErrorAction SilentlyContinue) {
+    $aria2 = Resolve-Aria2Exe
+    if ($aria2) {
         $a = @(
             "--continue=true", "--allow-overwrite=true", "--auto-file-renaming=false",
             "--split=8", "--max-connection-per-server=8", "--min-split-size=1M",
@@ -56,7 +142,7 @@ function Invoke-Download([string]$url, [string]$dest) {
         )
         if ($script:EffectiveProxy) { $a += "--all-proxy=$($script:EffectiveProxy)" }
         $a += $url
-        & aria2c @a
+        & $aria2 @a
         if ($LASTEXITCODE -ne 0) { throw "aria2c failed ($LASTEXITCODE) downloading $url" }
     } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         $c = @("-L", "--fail", "--retry", "10", "--retry-delay", "3", "-C", "-", "--progress-bar")

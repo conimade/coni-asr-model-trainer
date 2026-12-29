@@ -12,9 +12,11 @@
       and true resumable downloads (-c/--continue), even across interruptions.
       The archive is persisted under `<ProjectDir>/downloads/` so a partial
       download can always be resumed later.
-    - Falls back to `curl.exe` with `-C -` resume + progress bar when aria2c is
-      not installed; install aria2 with `winget install aria2.aria2` for the
-      best experience.
+    - If `aria2c` is missing when a download starts, it is installed
+      automatically (winget > choco > scoop > portable zip into
+      `<ProjectDir>/tools/aria2/`).
+    - Falls back to `curl.exe` with `-C -` resume + progress bar only if the
+      automatic aria2c installation fails.
     - Supports HTTP proxies via `-Proxy` or the HTTP_PROXY / HTTPS_PROXY /
       ALL_PROXY environment variables. If no proxy is configured and the common
       local proxy `http://127.0.0.1:7897` is listening, it is used automatically
@@ -92,14 +94,121 @@ if ($effectiveProxy) {
     Write-Host "==> Using proxy: $effectiveProxy" -ForegroundColor Cyan
 }
 
-# ---- Pick downloader -----------------------------------------------------
-$aria2 = Get-Command aria2c -ErrorAction SilentlyContinue
-$curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-if (-not $aria2) {
-    Write-Host "aria2c not found; falling back to curl.exe. Install aria2 for multi-connection downloads:" -ForegroundColor Yellow
-    Write-Host "  winget install aria2.aria2" -ForegroundColor Yellow
+# ---- Locate / auto-install aria2c ---------------------------------------
+function Find-Aria2Exe {
+    $cmd = Get-Command aria2c -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\aria2c.exe"),
+        (Join-Path $env:ProgramFiles "aria2\aria2c.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "aria2\aria2c.exe"),
+        (Join-Path $env:USERPROFILE "scoop\shims\aria2c.exe"),
+        (Join-Path $env:ChocolateyInstall "bin\aria2c.exe"),
+        (Join-Path $ProjectDir "tools\aria2\aria2c.exe")
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return $null
 }
-$downloader = if ($aria2) { "aria2c" } elseif ($curl) { "curl" } else { "webrequest" }
+
+function Refresh-ProcessPath {
+    try {
+        $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+        $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
+        $parts = @($machine, $user) | Where-Object { $_ }
+        if ($parts) { $env:Path = ($parts -join ";") }
+    } catch { }
+}
+
+function Ensure-Aria2Exe {
+    $exe = Find-Aria2Exe
+    if ($exe) { return $exe }
+
+    Write-Host "aria2c not found — installing aria2 automatically..." -ForegroundColor Yellow
+
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        # 1) winget (built into Windows 10/11)
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "==> winget install aria2.aria2" -ForegroundColor Cyan
+            & winget install --id aria2.aria2 -e --source winget --silent `
+                --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 |
+                ForEach-Object { Write-Host $_ }
+            Refresh-ProcessPath
+            Start-Sleep -Milliseconds 500
+            $exe = Find-Aria2Exe
+            if ($exe) { Write-Host "aria2c installed via winget: $exe" -ForegroundColor Green; return $exe }
+        }
+
+        # 2) Chocolatey
+        if (Get-Command choco -ErrorAction SilentlyContinue) {
+            Write-Host "==> choco install aria2 -y" -ForegroundColor Cyan
+            & choco install aria2 -y --no-progress 2>&1 | ForEach-Object { Write-Host $_ }
+            Refresh-ProcessPath
+            $exe = Find-Aria2Exe
+            if ($exe) { Write-Host "aria2c installed via Chocolatey: $exe" -ForegroundColor Green; return $exe }
+        }
+
+        # 3) Scoop
+        if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            Write-Host "==> scoop install aria2" -ForegroundColor Cyan
+            & scoop install aria2 2>&1 | ForEach-Object { Write-Host $_ }
+            Refresh-ProcessPath
+            $exe = Find-Aria2Exe
+            if ($exe) { Write-Host "aria2c installed via Scoop: $exe" -ForegroundColor Green; return $exe }
+        }
+    } catch {
+        Write-Host "Package-manager install of aria2 failed: $_" -ForegroundColor Yellow
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
+
+    # 4) Portable fallback: download official aria2 Windows zip directly.
+    $aria2Version = "1.37.0"
+    $zipName = "aria2-$aria2Version-win-64bit-build1.zip"
+    $url = "https://github.com/aria2/aria2/releases/download/release-$aria2Version/$zipName"
+    $toolsDir = Join-Path $ProjectDir "tools\aria2"
+    $tmpZip = Join-Path $dlDir $zipName
+    Write-Host "==> Downloading portable aria2 $aria2Version from GitHub" -ForegroundColor Cyan
+    try {
+        New-Item -ItemType Directory -Force $dlDir | Out-Null
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            $c = @("-L", "--fail", "--retry", "5", "--retry-delay", "3", "--progress-bar", "-o", $tmpZip)
+            if ($effectiveProxy) { $c += @("-x", $effectiveProxy) }
+            $c += $url
+            & curl.exe @c
+            if ($LASTEXITCODE -ne 0) { throw "curl failed with exit code $LASTEXITCODE" }
+        } else {
+            $old = $ProgressPreference
+            $ProgressPreference = 'Continue'
+            try {
+                if ($effectiveProxy) { Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing -Proxy $effectiveProxy }
+                else { Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing }
+            } finally { $ProgressPreference = $old }
+        }
+        $extractTmp = Join-Path $dlDir ("aria2_extract_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force $extractTmp | Out-Null
+        try {
+            Expand-Archive -Path $tmpZip -DestinationPath $extractTmp -Force
+            $exeFile = Get-ChildItem $extractTmp -Recurse -Filter "aria2c.exe" | Select-Object -First 1
+            if (-not $exeFile) { throw "aria2c.exe not found in downloaded archive" }
+            New-Item -ItemType Directory -Force $toolsDir | Out-Null
+            Copy-Item (Join-Path $exeFile.DirectoryName "*") $toolsDir -Recurse -Force
+        } finally {
+            if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
+        }
+        $exe = Join-Path $toolsDir "aria2c.exe"
+        if (Test-Path $exe) {
+            Write-Host "aria2c installed portable: $exe" -ForegroundColor Green
+            return $exe
+        }
+    } catch {
+        Write-Host "Automatic aria2 download failed: $_" -ForegroundColor Yellow
+    }
+    return $null
+}
 
 function Invoke-Download([string]$url, [string]$dest, [string]$label) {
     $control = $dest + ".aria2"
@@ -119,6 +228,16 @@ function Invoke-Download([string]$url, [string]$dest, [string]$label) {
     $destDir = Split-Path -Parent $dest
     $destName = Split-Path -Leaf $dest
     New-Item -ItemType Directory -Force $destDir | Out-Null
+
+    # Resolve the downloader lazily: only auto-install aria2c when a real
+    # download is actually needed.
+    $aria2Exe = Ensure-Aria2Exe
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if (-not $aria2Exe) {
+        $fallbackName = if ($curl) { $curl.Source } else { "Invoke-WebRequest" }
+        Write-Host "WARNING: aria2c unavailable even after auto-install; falling back to $fallbackName." -ForegroundColor Yellow
+    }
+    $downloader = if ($aria2Exe) { "aria2c" } elseif ($curl) { "curl" } else { "webrequest" }
 
     Write-Host "==> Downloading $label via $downloader" -ForegroundColor Cyan
     Write-Host "    $url" -ForegroundColor DarkGray
@@ -150,7 +269,7 @@ function Invoke-Download([string]$url, [string]$dest, [string]$label) {
             # recoverable: reconnect and resume from the .aria2 control file.
             $maxAttempts = 8
             for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-                & aria2c @a
+                & $aria2Exe @a
                 if ($LASTEXITCODE -eq 0) { break }
                 if ($attempt -eq $maxAttempts) {
                     throw "aria2c failed with exit code $LASTEXITCODE after $maxAttempts attempts for $url (progress kept in $control)"

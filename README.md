@@ -82,7 +82,7 @@ pwsh -ExecutionPolicy Bypass -File scripts\fetch_models.ps1 -Proxy http://127.0.
 下载说明：
 
 - `scripts/fetch_models.ps1` 优先使用 `aria2c -c` 多连接断点续传并显示实时进度，在 `project\downloads\` 保留 `.aria2` 控制文件；网络中断或连接过慢（如 aria2 exit code 5）会自动重试续传，手动重跑同一条命令也可继续；
-- 未安装 `aria2c` 时自动回退到 `curl.exe -C -`（同样支持续传与进度条）；可通过 `winget install aria2.aria2` 安装；
+- 仅在实际需要下载且系统缺少 `aria2c` 时自动安装：依次尝试 `winget install aria2.aria2`、`choco install aria2`、`scoop install aria2`，均不可用时自动下载官方便携版到 `project\\tools\\aria2\\aria2c.exe`；仅当自动安装失败才回退到 `curl.exe -C -`；`scripts\\setup_portable_python.ps1` 同样具备此自动安装逻辑；
 - 未显式指定 `-Proxy` 时依次读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`，若均未设置则自动探测本地常用代理端口（7897 / 7890 / 10809）；加 `-NoProxy` 可禁用；`-Connections N` 可调整并发连接数；
 - 除模型外还会下载 ONNX Runtime 1.22.0 的 `onnxruntime.dll` 到 `project\models\onnxruntime\`（可用 `-SkipOrt` 跳过）；应用启动时会自动通过 `ORT_DYLIB_PATH` 定位它，无需手动配置 PATH；
 - 官方 bundle 内容为 `model.int8.onnx`、`model.onnx`、`tokens.txt` 与 `test_wavs/`（无 `am.mvn`，推理引擎已适配可选 CMVN），Silero VAD 安装到 `project\models\silero_vad.onnx`；模型默认位于 `project\models\sensevoice-small\`，也可设置 `SVAS_MODEL_DIR` 指向自定义目录；
@@ -100,6 +100,15 @@ cargo run --bin sensevoice-studio -- --smoke-test --project-dir .\smoke_tmp
 # 发布构建
 cargo build --release --bin sensevoice-studio
 ```
+
+### 3.1 一键构建（build.cmd）
+
+根目录 `build.cmd` 提供图形化一键构建（PowerShell 5.1 + WinForms）：
+
+- 双击运行：弹出目标选择窗口，可选 `1. 全部（Windows + Android）`、`2. Windows`、`3. Android`
+- 构建前自动检查依赖（Rust 工具链与目标、PowerShell 7、MSVC Build Tools、JDK 17+、Android SDK Command-line Tools / 许可 / SDK 组件），缺失时逐项确认并自动安装
+- 命令行/CI：`build.cmd 1|2|3` 直接构建，`build.cmd 2 -CheckOnly` 仅检查环境（不弹窗、不安装）
+- Windows 目标调用 `scripts\build_release.ps1`，产物为 `dist\SenseVoiceStudio\sensevoice-studio.exe`；Android 目标调用 `gradlew.bat assembleDebug`（当前仓库尚未包含 Android/Gradle 工程时会明确报错退出）
 
 ### 4. 便携发布包
 
