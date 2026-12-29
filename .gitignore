@@ -13,4 +13,6 @@
 /models/sensevoice-small/*
 /python_worker/runtime/
 /python_worker/python.exe
+/project/
+/dist/
 *.log

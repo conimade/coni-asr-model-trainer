@@ -152,23 +152,35 @@ pub fn resolve_worker_dir(project_dir: &Path) -> PathBuf {
     project_dir.join("python_worker")
 }
 
-/// Resolve the Python executable: explicit env > embedded runtime > script-dir
-/// python.exe > PATH `python`.
+/// Candidate portable Python executables relative to a `python_worker` directory.
+pub fn embedded_python_candidates(worker_dir: &Path) -> [PathBuf; 2] {
+    [
+        worker_dir.join("runtime").join("python.exe"),
+        worker_dir.join("python.exe"),
+    ]
+}
+
+/// Resolve the Python executable: explicit env > embedded portable runtime
+/// (`python_worker/runtime/python.exe` or `python_worker/python.exe`) >
+/// exe-adjacent embedded runtime > PATH `python`.
 pub fn resolve_python(worker_dir: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("SVAS_PYTHON") {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
     }
-    let embedded = worker_dir.join("python.exe");
-    if embedded.exists() {
-        return embedded;
+    for cand in embedded_python_candidates(worker_dir) {
+        if cand.exists() {
+            return cand;
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let runtime = dir.join("python_worker").join("python.exe");
-            if runtime.exists() {
-                return runtime;
+            let adj_worker = dir.join("python_worker");
+            for cand in embedded_python_candidates(&adj_worker) {
+                if cand.exists() {
+                    return cand;
+                }
             }
         }
     }
@@ -504,6 +516,32 @@ mod tests {
         std::fs::write(ds.join("val_wav.scp"), format!("clip_0010 {}\n", wav.display())).unwrap();
         std::fs::write(ds.join("val_text.txt"), "clip_0010 验证文本\n").unwrap();
         ds
+    }
+
+    #[test]
+    fn embedded_python_is_preferred_over_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("python_worker");
+        std::fs::create_dir_all(worker.join("runtime")).unwrap();
+        let embedded = worker.join("runtime").join("python.exe");
+        std::fs::write(&embedded, b"stub").unwrap();
+        let resolved = resolve_python(&worker);
+        assert_eq!(resolved, embedded);
+
+        // Flat layout compatibility (`python_worker/python.exe`).
+        let dir2 = tempfile::tempdir().unwrap();
+        let worker2 = dir2.path().join("python_worker");
+        std::fs::create_dir_all(&worker2).unwrap();
+        let flat = worker2.join("python.exe");
+        std::fs::write(&flat, b"stub").unwrap();
+        assert_eq!(resolve_python(&worker2), flat);
+
+        // No embedded runtime -> falls back to PATH python.
+        let dir3 = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_python(&dir3.path().join("python_worker")),
+            PathBuf::from("python")
+        );
     }
 
     #[test]
