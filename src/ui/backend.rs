@@ -1,13 +1,21 @@
 //! Tokio background worker: audio capture, VAD, ONNX inference, training
 //! process supervision and export orchestration.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::audio::vad::{export_clips_to_wavs, VadConfig, VadEngine};
+use crate::audio::{decode_file_to_16k_mono, Recorder};
+use crate::inference::{SenseVoiceConfig, SenseVoiceEngine};
+use crate::state::{AudioClipItem, ClipSource, WizardStage};
+use crate::trainer::dataset_export::export_dataset;
+use crate::trainer::process_mgr::TrainingProcess;
 
 use super::model::AppModel;
 use super::shell_window::WM_APP_STATE_UPDATED;
@@ -15,6 +23,23 @@ use super::shell_window::WM_APP_STATE_UPDATED;
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     Refresh,
+    StartRecord {
+        text: String,
+        source: ClipSource,
+    },
+    StopRecord,
+    ImportFile(PathBuf),
+    ImportDemoAudio,
+    DraftPendingClips,
+    PlayClip(PathBuf),
+    RunAb,
+    StartTraining,
+    StopTraining,
+    ToggleAutoSleep,
+    ExportPackage {
+        dir: Option<PathBuf>,
+    },
+    BackToStage1,
     Shutdown,
 }
 
@@ -39,6 +64,10 @@ impl BackendHandle {
                 project_dir,
                 model,
                 hwnd: notify_hwnd,
+                recorder: None,
+                vad: None,
+                engine: None,
+                training: None,
             };
             worker.run(rx).await;
         });
@@ -60,7 +89,7 @@ impl BackendHandle {
     pub fn shutdown(mut self) {
         let _ = self.tx.send(AppCommand::Shutdown);
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(std::time::Duration::from_millis(1500));
+            rt.shutdown_timeout(Duration::from_millis(1500));
         }
     }
 }
@@ -69,6 +98,33 @@ pub struct Worker {
     pub project_dir: PathBuf,
     pub model: Arc<Mutex<AppModel>>,
     pub hwnd: Arc<AtomicIsize>,
+    recorder: Option<Recorder>,
+    vad: Option<VadEngine>,
+    engine: Option<SenseVoiceEngine>,
+    training: Option<TrainingProcess>,
+}
+
+/// Locate SenseVoice model files inside `<project_dir>/models/sensevoice-small/`.
+pub fn sensevoice_model_dir(project_dir: &Path) -> PathBuf {
+    if let Ok(p) = std::env::var("SVAS_MODEL_DIR") {
+        return PathBuf::from(p);
+    }
+    project_dir.join("models").join("sensevoice-small")
+}
+
+/// Pick the ONNX model file among common export names.
+pub fn find_onnx_model(dir: &Path, preferred: &str) -> Option<PathBuf> {
+    let preferred = dir.join(preferred);
+    if preferred.exists() {
+        return Some(preferred);
+    }
+    for name in ["model_quant.onnx", "model.onnx", "model.int8.onnx", "sensevoice.onnx"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 impl Worker {
@@ -95,12 +151,563 @@ impl Worker {
         self.notify();
     }
 
-    async fn run(&mut self, mut rx: UnboundedReceiver<AppCommand>) {
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                AppCommand::Refresh => self.update(|m| m.status = "就绪".into()),
-                AppCommand::Shutdown => break,
+    fn ensure_vad(&mut self) -> Result<&mut VadEngine> {
+        if self.vad.is_none() {
+            let model = self.project_dir.join("models").join("silero_vad.onnx");
+            let path = if model.exists() { Some(model.as_path()) } else { None };
+            let engine = VadEngine::new(path, VadConfig::default())?;
+            self.vad = Some(engine);
+        }
+        Ok(self.vad.as_mut().unwrap())
+    }
+
+    fn ensure_engine(&mut self) -> Result<&mut SenseVoiceEngine> {
+        if self.engine.is_none() {
+            let dir = sensevoice_model_dir(&self.project_dir);
+            let model_path = find_onnx_model(&dir, "model_quant.onnx")
+                .ok_or_else(|| anyhow!("未找到 SenseVoice 模型文件（目录：{}）", dir.display()))?;
+            let tokens = dir.join("tokens.txt");
+            let mvn = dir.join("am.mvn");
+            let cfg = SenseVoiceConfig {
+                language: 0,
+                text_norm: 0,
+                num_threads: 2,
+            };
+            let engine = SenseVoiceEngine::load(&model_path, &tokens, Some(&mvn), cfg)?;
+            self.engine = Some(engine);
+            self.update(|m| m.inference_loaded = true);
+        }
+        Ok(self.engine.as_mut().unwrap())
+    }
+
+    fn unload_engine(&mut self) {
+        if let Some(mut e) = self.engine.take() {
+            e.unload();
+            drop(e);
+        }
+        self.update(|m| m.inference_loaded = false);
+    }
+
+    fn wav_path(&self, rel: &str) -> PathBuf {
+        self.project_dir.join(rel)
+    }
+
+    /// Persist a new clip entry (wav already on disk) and refresh counters.
+    fn add_clip_record(
+        &mut self,
+        id_prefix: &str,
+        wav_rel: &str,
+        duration_ms: u64,
+        text: String,
+        source: ClipSource,
+        is_verified: bool,
+    ) -> AudioClipItem {
+        let mut m = self.model.lock().unwrap();
+        let id = m.manifest.next_clip_id();
+        let _ = id_prefix;
+        let item = AudioClipItem {
+            id,
+            wav_rel_path: wav_rel.to_string(),
+            duration_ms,
+            text,
+            source,
+            is_verified,
+            is_discarded: false,
+            created_at_ts: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        m.manifest.add_clip(item.clone());
+        let _ = m.save();
+        item
+    }
+
+    async fn handle(&mut self, cmd: AppCommand) {
+        match cmd {
+            AppCommand::Refresh => self.update(|m| m.status = "就绪".into()),
+            AppCommand::StartRecord { text, source } => self.start_record(text, source),
+            AppCommand::StopRecord => self.stop_record(),
+            AppCommand::ImportFile(path) => self.import_file(path),
+            AppCommand::ImportDemoAudio => self.import_demo_audio(),
+            AppCommand::DraftPendingClips => self.draft_pending_clips(),
+            AppCommand::PlayClip(_) => { /* handled on UI thread via PlaySoundW */ }
+            AppCommand::RunAb => self.run_ab(),
+            AppCommand::StartTraining => { self.update(|m| m.status = "训练模块准备中".into()); }
+            AppCommand::StopTraining => {}
+            AppCommand::ToggleAutoSleep => self.toggle_auto_sleep(),
+            AppCommand::ExportPackage { .. } => { self.update(|m| m.status = "导出模块准备中".into()); }
+            AppCommand::BackToStage1 => self.back_to_stage1(),
+            AppCommand::Shutdown => {
+                if let Some(rec) = self.recorder.take() {
+                    let _ = rec.stop();
+                }
+                self.unload_engine();
             }
         }
     }
+
+    fn start_record(&mut self, text: String, source: ClipSource) {
+        if self.recorder.is_some() {
+            // toggle: second press stops
+            self.stop_record();
+            return;
+        }
+        match Recorder::start() {
+            Ok(rec) => {
+                self.recorder = Some(rec);
+                self.update(|m| {
+                    m.is_recording = true;
+                    m.recording_elapsed_ms = 0;
+                    m.rms_db = -90.0;
+                    if source == ClipSource::FreeRecord {
+                        m.prompt_text = text.clone();
+                    }
+                    m.error = None;
+                    m.status = match source {
+                        ClipSource::FreeRecord => "正在自由录音…再按空格结束".into(),
+                        _ => "正在录音…再按空格停止并保存".into(),
+                    };
+                });
+            }
+            Err(e) => {
+                self.update(|m| {
+                    m.is_recording = false;
+                    m.error = Some(format!("无法开始录音: {e}"));
+                });
+            }
+        }
+    }
+
+    fn stop_record(&mut self) {
+        let Some(rec) = self.recorder.take() else {
+            self.update(|m| m.is_recording = false);
+            return;
+        };
+        let audio = match rec.stop() {
+            Ok(a) => a,
+            Err(e) => {
+                self.update(|m| {
+                    m.is_recording = false;
+                    m.error = Some(format!("录音停止失败: {e}"));
+                });
+                return;
+            }
+        };
+
+        let (prompt, source) = {
+            let m = self.model.lock().unwrap();
+            let source = if m.prompt_text.is_empty() || m.last_record_ok == Some(false) {
+                ClipSource::PromptRead
+            } else {
+                ClipSource::PromptRead
+            };
+            let _ = source;
+            (m.prompt_text.clone(), ClipSource::PromptRead)
+        };
+        // The worker records the intended source in the model before starting;
+        // FreeRecord is tracked through last_record_ok=false sentinel set by controller.
+        let intended_source = {
+            let m = self.model.lock().unwrap();
+            if m.prompt_text.starts_with("[FREE]") {
+                ClipSource::FreeRecord
+            } else {
+                ClipSource::PromptRead
+            }
+        };
+        let source = intended_source;
+        let prompt = prompt.strip_prefix("[FREE]").unwrap_or(&prompt).to_string();
+
+        if audio.samples_16k.is_empty() || audio.duration_ms < 300 {
+            self.update(|m| {
+                m.is_recording = false;
+                m.rms_db = -90.0;
+                m.status = "录音过短，已忽略".into();
+            });
+            return;
+        }
+
+        if source == ClipSource::FreeRecord {
+            match self.process_free_or_imported(&audio.samples_16k, ClipSource::FreeRecord, "free") {
+                Ok((clips, ms)) => {
+                    self.update(|m| {
+                        m.is_recording = false;
+                        m.rms_db = -90.0;
+                        m.last_record_ok = None;
+                        m.prompt_text = m.current_prompt().unwrap_or_default();
+                        m.status = format!("自由录音完成：{} 个切片，有效人声 {:.1}s", clips, ms as f64 / 1000.0);
+                    });
+                }
+                Err(e) => self.update(|m| {
+                    m.is_recording = false;
+                    m.error = Some(format!("自由录音切分失败: {e}"));
+                }),
+            }
+            return;
+        }
+
+        // Teleprompter reading: save captured audio directly, auto-verified.
+        let mut m = self.model.lock().unwrap();
+        let id = m.manifest.next_clip_id();
+        let rel = format!("wavs/{id}.wav");
+        let path = self.project_dir.join(&rel);
+        if let Err(e) = audio.save_wav(&path) {
+            m.is_recording = false;
+            m.error = Some(format!("保存 WAV 失败: {e}"));
+            return;
+        }
+        let item = AudioClipItem {
+            id: id.clone(),
+            wav_rel_path: rel,
+            duration_ms: audio.duration_ms,
+            text: prompt,
+            source: ClipSource::PromptRead,
+            is_verified: true,
+            is_discarded: false,
+            created_at_ts: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        drop(m);
+        self.add_clip_record("", &item.wav_rel_path.clone(), item.duration_ms, item.text.clone(), ClipSource::PromptRead, true);
+        self.update(|m| {
+            m.is_recording = false;
+            m.rms_db = -90.0;
+            m.last_record_ok = Some(true);
+            m.next_prompt();
+            m.error = None;
+            m.status = format!(
+                "已保存 {}（{:.1}s），累计有效人声 {}",
+                id,
+                item.duration_ms as f64 / 1000.0,
+                m.progress_label()
+            );
+        });
+    }
+
+    /// Run VAD on 16k mono audio and persist each resulting clip.
+    fn process_free_or_imported(
+        &mut self,
+        samples_16k: &[f32],
+        source: ClipSource,
+        _prefix: &str,
+    ) -> Result<(usize, u64)> {
+        let (clips, total_ms) = {
+            let vad = self.ensure_vad()?;
+            vad.segment(samples_16k)?
+        };
+        if clips.is_empty() {
+            return Ok((0, 0));
+        }
+        let wav_dir = self.project_dir.join("wavs");
+        std::fs::create_dir_all(&wav_dir).ok();
+        // Assign clip ids sequentially under model lock to avoid duplicates.
+        let mut ids = Vec::new();
+        {
+            let mut m = self.model.lock().unwrap();
+            for _ in 0..clips.len() {
+                ids.push(m.manifest.next_clip_id());
+            }
+        }
+        // Write files with those ids.
+        let mut written = Vec::new();
+        for (clip, id) in clips.iter().zip(ids.iter()) {
+            let path = wav_dir.join(format!("{id}.wav"));
+            crate::audio::write_wav_16k(&path, &clip.samples)?;
+            written.push((id.clone(), format!("wavs/{id}.wav"), clip.duration_ms));
+        }
+        let mut m = self.model.lock().unwrap();
+        for (id, rel, ms) in written {
+            m.manifest.add_clip(AudioClipItem {
+                id,
+                wav_rel_path: rel,
+                duration_ms: ms,
+                text: String::new(),
+                source,
+                is_verified: false,
+                is_discarded: false,
+                created_at_ts: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            });
+        }
+        let _ = m.save();
+        Ok((clips.len(), total_ms))
+    }
+
+    fn import_file(&mut self, path: PathBuf) {
+        self.update(|m| {
+            m.import_running = true;
+            m.error = None;
+            m.status = format!("正在解码并切分 {} …", path.display());
+        });
+        let result = (|| -> Result<(usize, u64)> {
+            let samples = decode_file_to_16k_mono(&path)
+                .with_context(|| format!("解码音频失败: {}", path.display()))?;
+            self.process_free_or_imported(&samples, ClipSource::Imported, "imp")
+        })();
+        match result {
+            Ok((n, ms)) => self.update(|m| {
+                m.import_running = false;
+                if n == 0 {
+                    m.status = "导入完成，但未检测到有效人声".into();
+                } else {
+                    m.status = format!("导入完成：{} 个切片，有效人声 {:.1}s，累计 {}", n, ms as f64 / 1000.0, m.progress_label());
+                }
+            }),
+            Err(e) => self.update(|m| {
+                m.import_running = false;
+                m.error = Some(format!("导入失败: {e}"));
+            }),
+        }
+    }
+
+    /// Generate a synthetic 30s demo WAV (10s silence + 20s actual speech-like tone
+    /// bursts) so the whole VAD pipeline can be exercised without external assets.
+    fn import_demo_audio(&mut self) {
+        self.update(|m| {
+            m.status = "正在生成并导入演示音频…".into();
+            m.error = None;
+        });
+        let result = (|| -> Result<(usize, u64)> {
+            let dir = self.project_dir.join("imports");
+            std::fs::create_dir_all(&dir).ok();
+            let path = dir.join("demo_30s.wav");
+            if !path.exists() {
+                let rate = 16_000u32;
+                let mut audio = vec![0f32; rate as usize * 10];
+                for i in 0..4 {
+                    let n = (rate as f32 * 4.625) as usize;
+                    let freq = 220.0 + i as f32 * 40.0;
+                    audio.extend((0..n).map(|k| {
+                        0.35 * (2.0 * std::f32::consts::PI * freq * k as f32 / rate as f32).sin()
+                    }));
+                    if i < 3 {
+                        audio.extend(vec![0f32; rate as usize / 2]);
+                    }
+                }
+                crate::audio::write_wav_16k(&path, &audio)?;
+            }
+            let samples = decode_file_to_16k_mono(&path)?;
+            self.process_free_or_imported(&samples, ClipSource::Imported, "demo")
+        })();
+        match result {
+            Ok((n, ms)) => self.update(|m| {
+                m.status = format!("演示音频导入完成：{} 个切片，{:.1}s", n, ms as f64 / 1000.0);
+            }),
+            Err(e) => self.update(|m| m.error = Some(format!("演示音频导入失败: {e}"))),
+        }
+    }
+
+    /// Stage 2 batch draft: fill empty transcriptions for unverified clips.
+    fn draft_pending_clips(&mut self) {
+        let pending: Vec<(String, String)> = {
+            let m = self.model.lock().unwrap();
+            m.manifest
+                .clips
+                .iter()
+                .filter(|c| !c.is_verified && !c.is_discarded && c.text.trim().is_empty())
+                .map(|c| (c.id.clone(), c.wav_rel_path.clone()))
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let model_available = sensevoice_model_dir(&self.project_dir).exists()
+            && find_onnx_model(&sensevoice_model_dir(&self.project_dir), "model_quant.onnx")
+                .is_some();
+        if !model_available {
+            // Fall back to a placeholder so review can still proceed manually.
+            {
+                let mut m = self.model.lock().unwrap();
+                for (id, _) in &pending {
+                    if let Some(c) = m.manifest.find_clip_mut(id) {
+                        c.text = "（未安装 SenseVoice 模型，请手动输入文本）".into();
+                    }
+                }
+                m.status = format!("已为 {} 个片段生成占位初稿（未检测到模型文件）", pending.len());
+                let _ = m.save();
+            }
+            self.notify();
+            return;
+        }
+        self.update(|m| m.status = format!("正在批量粗标 {} 个片段…", pending.len()));
+        let mut ok = 0usize;
+        let mut errors = 0usize;
+        for (id, rel) in pending {
+            let path = self.wav_path(&rel);
+            let result = (|| -> Result<String> {
+                let samples = crate::audio::read_wav_mono(&path)?.0;
+                let engine = self.ensure_engine()?;
+                engine.transcribe(&samples)
+            })();
+            match result {
+                Ok(text) if !text.trim().is_empty() => {
+                    ok += 1;
+                    let mut m = self.model.lock().unwrap();
+                    if let Some(c) = m.manifest.find_clip_mut(&id) {
+                        c.text = text;
+                    }
+                }
+                Ok(_) => {
+                    errors += 1;
+                    let mut m = self.model.lock().unwrap();
+                    if let Some(c) = m.manifest.find_clip_mut(&id) {
+                        c.text = "（识别为空，请手动输入）".into();
+                    }
+                }
+                Err(e) => {
+                    errors += 1;
+                    let mut m = self.model.lock().unwrap();
+                    if let Some(c) = m.manifest.find_clip_mut(&id) {
+                        c.text = "（粗标失败，请手动输入）".into();
+                    }
+                    m.error = Some(format!("粗标失败: {e}"));
+                }
+            }
+        }
+        {
+            let mut m = self.model.lock().unwrap();
+            let _ = m.save();
+            m.status = format!("粗标完成：成功 {ok}，需手动处理 {errors}");
+        }
+        self.notify();
+    }
+
+    fn run_ab(&mut self) {
+        self.update(|m| {
+            m.ab.running = true;
+            m.ab.baseline_text = "推理中…".into();
+            m.ab.finetuned_text = "推理中…".into();
+            m.error = None;
+        });
+        let result = (|| -> Result<(String, String, String)> {
+            let base_dir = sensevoice_model_dir(&self.project_dir);
+            let base_model = find_onnx_model(&base_dir, "model_quant.onnx")
+                .ok_or_else(|| anyhow!("未找到原版模型，目录 {}", base_dir.display()))?;
+            let ft_path = self.project_dir.join("exports").join("model_quant.onnx");
+            if !ft_path.exists() {
+                return Err(anyhow!("未找到微调后的 exports/model_quant.onnx，请先完成训练导出"));
+            }
+            let tokens = base_dir.join("tokens.txt");
+            let mvn = base_dir.join("am.mvn");
+            // Prefer first validation clip, otherwise last active clip.
+            let wav_rel = {
+                let m = self.model.lock().unwrap();
+                let val = std::fs::read_to_string(self.project_dir.join("dataset").join("val_wav.scp"))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().next().and_then(|l| {
+                            l.split_whitespace().nth(1).map(|p| PathBuf::from(p))
+                        })
+                    });
+                match val {
+                    Some(p) if p.exists() => p,
+                    _ => {
+                        let clip = m
+                            .manifest
+                            .clips
+                            .iter()
+                            .rev()
+                            .find(|c| c.is_trainable())
+                            .ok_or_else(|| anyhow!("没有可用于对比的已确认片段"))?;
+                        self.project_dir.join(&clip.wav_rel_path)
+                    }
+                }
+            };
+            let samples = crate::audio::read_wav_mono(&wav_rel)?.0;
+            let label = wav_rel.file_name().unwrap_or_default().to_string_lossy().to_string();
+
+            let mut base = SenseVoiceEngine::load(
+                &base_model,
+                &tokens,
+                Some(&mvn),
+                SenseVoiceConfig::default(),
+            )?;
+            let base_text = base.transcribe(&samples)?;
+            base.unload();
+
+            let mut ft = SenseVoiceEngine::load(
+                &ft_path,
+                &tokens,
+                Some(&mvn),
+                SenseVoiceConfig::default(),
+            )?;
+            let ft_text = ft.transcribe(&samples)?;
+            ft.unload();
+            Ok((label, base_text, ft_text))
+        })();
+        match result {
+            Ok((label, base_text, ft_text)) => self.update(|m| {
+                m.ab.running = false;
+                m.ab.source_label = label;
+                m.ab.baseline_text = base_text;
+                m.ab.finetuned_text = ft_text;
+                m.status = "AB 对比完成".into();
+            }),
+            Err(e) => self.update(|m| {
+                m.ab.running = false;
+                m.ab.baseline_text = String::new();
+                m.ab.finetuned_text = String::new();
+                m.error = Some(format!("AB 对比失败: {e}"));
+            }),
+        }
+    }
+
+    fn toggle_auto_sleep(&mut self) {
+        let mut m = self.model.lock().unwrap();
+        m.manifest.train_config.auto_sleep_after_training =
+            !m.manifest.train_config.auto_sleep_after_training;
+        let on = m.manifest.train_config.auto_sleep_after_training;
+        let _ = m.save();
+        m.status = if on { "已开启：训练完成后自动休眠".into() } else { "已关闭自动休眠".into() };
+        drop(m);
+        self.notify();
+    }
+
+    fn back_to_stage1(&mut self) {
+        let mut m = self.model.lock().unwrap();
+        m.manifest.stage = WizardStage::DataCollection {
+            valid_speech_ms: m.manifest.retained_speech_ms(),
+            target_ms: crate::state::TARGET_SPEECH_MS,
+        };
+        let _ = m.save();
+        m.status = "已返回 Stage 1 补充语料".into();
+        drop(m);
+        self.notify();
+    }
+
+    pub async fn run(&mut self, mut rx: UnboundedReceiver<AppCommand>) {
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => {
+                    match cmd {
+                        Some(AppCommand::Shutdown) | None => {
+                            self.handle(AppCommand::Shutdown).await;
+                            break;
+                        }
+                        Some(cmd) => self.handle(cmd).await,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)), if self.recorder.is_some() => {
+                    if let Some(rec) = &self.recorder {
+                        let rms = rec.rms_db();
+                        let elapsed = rec.elapsed_ms();
+                        self.update(|m| {
+                            m.rms_db = rms;
+                            m.recording_elapsed_ms = elapsed;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Keep imports referenced for later training tasks.
+#[allow(dead_code)]
+fn _refs() {
+    let _ = export_dataset;
 }

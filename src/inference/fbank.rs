@@ -323,13 +323,15 @@ mod tests {
         let (flat, frames) = apply_lfr(&fbank, 7, 6);
         assert_eq!(frames, 2);
         assert_eq!(flat.len(), 2 * 7 * 80);
-        // first output frame starts centered at index 0: frames 0,0,0,0,0,1,2 (left pad 3)
+        // first output frame starts centered at index 0 with left pad 3:
+        // frames 0,0,0,0,1,2,3
         assert_eq!(flat[0], 0.0);
-        // last block of first LFR frame is original frame index 2
+        // last block of first LFR frame is original frame index 3
         let offset_last = 6 * 80;
-        assert_eq!(flat[offset_last], 2.0);
+        assert_eq!(flat[offset_last], 3.0);
         // second LFR frame center index 6 -> frames 3..=9
         assert_eq!(flat[7 * 80], 3.0);
+        assert_eq!(flat[8 * 80], 4.0);
     }
 
     #[test]
@@ -337,8 +339,9 @@ mod tests {
         let fbank: Vec<Vec<f32>> = (0..8).map(|i| vec![i as f32; 80]).collect();
         let (flat, frames) = apply_lfr(&fbank, 7, 6);
         assert_eq!(frames, 2);
-        // second frame starts at center 6 -> indices 3..=9 clamped to 7
-        let last_block = flat[(7 * 7 - 1) * 80];
+        // second frame starts at center 6 -> indices 3,4,5,6,7,7,7
+        assert_eq!(flat[7 * 80], 3.0);
+        let last_block = flat[(2 * 7 - 1) * 80];
         assert_eq!(last_block, 7.0);
     }
 

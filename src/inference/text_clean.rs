@@ -43,13 +43,19 @@ pub fn normalize_text(raw: &str) -> String {
     let mut chars = out.chars().peekable();
     while let Some(c) = chars.next() {
         if c == ' ' {
-            let prev_cjk = cleaned
-                .chars()
-                .last()
-                .map(is_cjk_or_punct)
-                .unwrap_or(false);
-            let next_cjk = chars.peek().map(|&n| is_cjk_or_punct(n)).unwrap_or(false);
-            if prev_cjk || next_cjk {
+            let prev = cleaned.chars().last();
+            let next = chars.peek().copied();
+            let drop_space = match (prev, next) {
+                (Some(p), Some(n)) => {
+                    (is_cjk(p) && is_cjk(n))
+                        || is_cjk_punct(p)
+                        || is_cjk_punct(n)
+                }
+                (Some(p), None) => is_cjk_punct(p),
+                (None, Some(n)) => is_cjk_punct(n),
+                (None, None) => true,
+            };
+            if drop_space {
                 continue;
             }
             cleaned.push(' ');
@@ -60,12 +66,19 @@ pub fn normalize_text(raw: &str) -> String {
     multi_space().replace_all(cleaned.trim(), " ").into_owned()
 }
 
-fn is_cjk_or_punct(c: char) -> bool {
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF // CJK unified ideographs
+            | 0x3400..=0x4DBF // CJK extension A
+    )
+}
+
+fn is_cjk_punct(c: char) -> bool {
     matches!(
         c as u32,
         0x3000..=0x303F // CJK symbols and punctuation
-            | 0x4E00..=0x9FFF // CJK unified ideographs
-            | 0xFF00..=0xFFEF // full-width forms
+            | 0xFF00..=0xFFEF // full-width forms (，！？ etc.)
     )
 }
 

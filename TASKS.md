@@ -38,7 +38,7 @@
   - **目标**：使用 `ort` 加载 `silero_vad.onnx`，实现长音频（支持录音文件与外部导入音频）人声活动检测，自动过滤纯静音片段，将连续语音按自然停顿切分为 3~12 秒短句，并精确计算累计有效人声毫秒数。
   - **验收标准**：输入一段包含 10 秒静音和 20 秒说话的 30 秒测试音频，输出切分后的短句 WAV 列表，且统计的有效人声时长误差在 ±500ms 以内。
 
-- [ ] **T06：实现原版 SenseVoiceSmall ONNX 本地推理与显式内存释放（`src/inference/sensevoice_ort.rs`）**
+- [x] **T06：实现原版 SenseVoiceSmall ONNX 本地推理与显式内存释放（`src/inference/sensevoice_ort.rs`）**
   - **目标**：封装 `SenseVoiceSmall` INT8 ONNX 模型加载、Fbank 特征提取（或调用配套前端）、贪心解码与 `<|zh|>`/`<|NEUTRAL|>` 控制标签清洗；提供显式的 `unload()` 方法释放 Session 内存。
   - **验收标准**：对测试中文语音推理输出干净带标点文本；调用 `unload()` 后进程内存占用回落至 120MB 以下。
 
