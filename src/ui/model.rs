@@ -31,6 +31,7 @@ pub struct AbUiState {
     pub finetuned_text: String,
     pub running: bool,
     pub is_accepted: bool,
+    pub recording: bool,
 }
 
 /// Stage 5 export result.

@@ -166,6 +166,11 @@ pub fn dispatch(rt: &mut AppRuntime, action: UiAction) {
             send(rt, AppCommand::RunAb);
             return;
         }
+        UiAction::ToggleAbRecord => {
+            drop(m);
+            send(rt, AppCommand::ToggleAbRecord);
+            return;
+        }
         UiAction::AcceptAb => {
             if let WizardStage::AbTesting {
                 finetuned_onnx_path,

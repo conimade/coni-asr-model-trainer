@@ -74,6 +74,7 @@ pub enum UiAction {
     // Stage 4
     AcceptAb,
     RunAbOnValidation,
+    ToggleAbRecord,
     BackToStage1,
     // Stage 5
     ExportPackage,

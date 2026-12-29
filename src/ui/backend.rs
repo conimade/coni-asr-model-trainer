@@ -34,6 +34,7 @@ pub enum AppCommand {
     DraftPendingClips,
     PlayClip(PathBuf),
     RunAb,
+    ToggleAbRecord,
     StartTraining,
     StopTraining,
     ToggleAutoSleep,
@@ -70,6 +71,7 @@ impl BackendHandle {
                 engine: None,
                 training: None,
                 training_stop: None,
+                ab_recorder: None,
                 recording_source: ClipSource::PromptRead,
                 recording_prompt: String::new(),
             };
@@ -109,6 +111,7 @@ pub struct Worker {
     /// inside the spawned training pipeline task.
     training: Option<TrainingProcess>,
     training_stop: Option<oneshot::Sender<()>>,
+    ab_recorder: Option<Recorder>,
     recording_source: ClipSource,
     recording_prompt: String,
 }
@@ -610,6 +613,7 @@ impl Worker {
             AppCommand::DraftPendingClips => self.draft_pending_clips(),
             AppCommand::PlayClip(_) => { /* handled on UI thread via PlaySoundW */ }
             AppCommand::RunAb => self.run_ab(),
+            AppCommand::ToggleAbRecord => self.toggle_ab_record(),
             AppCommand::StartTraining => self.start_training(),
             AppCommand::StopTraining => self.stop_training(),
             AppCommand::ToggleAutoSleep => self.toggle_auto_sleep(),
@@ -617,6 +621,9 @@ impl Worker {
             AppCommand::BackToStage1 => self.back_to_stage1(),
             AppCommand::Shutdown => {
                 if let Some(rec) = self.recorder.take() {
+                    let _ = rec.stop();
+                }
+                if let Some(rec) = self.ab_recorder.take() {
                     let _ = rec.stop();
                 }
                 if let Some(tx) = self.training_stop.take() {
@@ -943,25 +950,11 @@ impl Worker {
         self.notify();
     }
 
+    /// Pick the first validation clip (or last trainable clip) and compare the
+    /// baseline vs finetuned ONNX models on it.
     fn run_ab(&mut self) {
-        self.update(|m| {
-            m.ab.running = true;
-            m.ab.baseline_text = "推理中…".into();
-            m.ab.finetuned_text = "推理中…".into();
-            m.error = None;
-        });
-        let result = (|| -> Result<(String, String, String)> {
-            let base_dir = sensevoice_model_dir(&self.project_dir);
-            let base_model = find_onnx_model(&base_dir, "model_quant.onnx")
-                .ok_or_else(|| anyhow!("未找到原版模型，目录 {}", base_dir.display()))?;
-            let ft_path = self.project_dir.join("exports").join("model_quant.onnx");
-            if !ft_path.exists() {
-                return Err(anyhow!("未找到微调后的 exports/model_quant.onnx，请先完成训练导出"));
-            }
-            let tokens = base_dir.join("tokens.txt");
-            let mvn = base_dir.join("am.mvn");
-            // Prefer first validation clip, otherwise last active clip.
-            let wav_rel = {
+        let picked = (|| -> Result<(Vec<f32>, String)> {
+            let wav_path = {
                 let m = self.model.lock().unwrap();
                 let val = std::fs::read_to_string(self.project_dir.join("dataset").join("val_wav.scp"))
                     .ok()
@@ -984,17 +977,123 @@ impl Worker {
                     }
                 }
             };
-            let samples = crate::audio::read_wav_mono(&wav_rel)?.0;
-            let label = wav_rel.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let samples = crate::audio::read_wav_mono(&wav_path)?.0;
+            let label = wav_path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            Ok((samples, label))
+        })();
+        match picked {
+            Ok((samples, label)) => self.run_ab_on_samples(&samples, label),
+            Err(e) => self.update(|m| {
+                m.ab.running = false;
+                m.error = Some(format!("AB 对比失败: {e}"));
+            }),
+        }
+    }
 
+    /// Toggle recording a live sample for Stage 4 AB comparison.
+    fn toggle_ab_record(&mut self) {
+        if let Some(rec) = self.ab_recorder.take() {
+            self.update(|m| {
+                m.ab.recording = false;
+                m.ab.running = true;
+                m.ab.baseline_text = "推理中…".into();
+                m.ab.finetuned_text = "推理中…".into();
+                m.status = "正在对实时录音样本执行双模型对比…".into();
+            });
+            match rec.stop() {
+                Ok(audio) => {
+                    if audio.samples_16k.is_empty() || audio.duration_ms < 300 {
+                        self.update(|m| {
+                            m.ab.running = false;
+                            m.status = "录音过短，已取消 AB 对比".into();
+                        });
+                        return;
+                    }
+                    let dir = self.project_dir.join("ab_samples");
+                    std::fs::create_dir_all(&dir).ok();
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let label = format!("实时录音_{ts}.wav");
+                    let _ = audio.save_wav(&dir.join(&label));
+                    self.run_ab_on_samples(&audio.samples_16k, label);
+                }
+                Err(e) => self.update(|m| {
+                    m.ab.running = false;
+                    m.error = Some(format!("AB 录音停止失败: {e}"));
+                }),
+            }
+            return;
+        }
+        // Do not start a second recorder while Stage 1 is recording.
+        if self.recorder.is_some() {
+            self.update(|m| m.status = "正在 Stage 1 录音，请先停止后再录制 AB 样本".into());
+            return;
+        }
+        match Recorder::start() {
+            Ok(rec) => {
+                self.ab_recorder = Some(rec);
+                self.update(|m| {
+                    m.ab.recording = true;
+                    m.ab.running = false;
+                    m.error = None;
+                    m.status = "正在录制 AB 对比样本…再次点击结束并对比".into();
+                });
+            }
+            Err(e) => self.update(|m| {
+                m.ab.recording = false;
+                m.error = Some(format!("无法开始 AB 录音: {e}"));
+            }),
+        }
+    }
+
+    fn run_ab_on_samples(&mut self, samples: &[f32], label: String) {
+        self.update(|m| {
+            m.ab.running = true;
+            m.ab.source_label = label.clone();
+            m.ab.baseline_text = "推理中…".into();
+            m.ab.finetuned_text = "推理中…".into();
+            m.error = None;
+        });
+        let label_for_task = label.clone();
+        let result = (|| -> Result<(String, String)> {
+            let ft_path = self.project_dir.join("exports").join("model_quant.onnx");
+            if !ft_path.exists() {
+                return Err(anyhow!(
+                    "未找到微调后的 exports/model_quant.onnx，请先完成训练导出"
+                ));
+            }
+            if env_flag("SVAS_DRY_RUN") {
+                let secs = samples.len() as f64 / 16_000.0;
+                return Ok((
+                    format!(
+                        "【dry-run 原版模型】样本 {}（{:.1}s）：未加载真实 ONNX，基线输出占位",
+                        label_for_task, secs
+                    ),
+                    format!(
+                        "【dry-run 微调模型】样本 {}（{:.1}s）：未加载真实 ONNX，微调输出占位",
+                        label_for_task, secs
+                    ),
+                ));
+            }
+            let base_dir = sensevoice_model_dir(&self.project_dir);
+            let base_model = find_onnx_model(&base_dir, "model_quant.onnx")
+                .ok_or_else(|| anyhow!("未找到原版模型，目录 {}", base_dir.display()))?;
+            let tokens = base_dir.join("tokens.txt");
+            let mvn = base_dir.join("am.mvn");
+
+            // Baseline and finetuned models are loaded one at a time so peak RAM
+            // never holds two SenseVoice sessions simultaneously.
             let mut base = SenseVoiceEngine::load(
                 &base_model,
                 &tokens,
                 Some(&mvn),
                 SenseVoiceConfig::default(),
             )?;
-            let base_text = base.transcribe(&samples)?;
+            let base_text = base.transcribe(samples)?;
             base.unload();
+            drop(base);
 
             let mut ft = SenseVoiceEngine::load(
                 &ft_path,
@@ -1002,17 +1101,18 @@ impl Worker {
                 Some(&mvn),
                 SenseVoiceConfig::default(),
             )?;
-            let ft_text = ft.transcribe(&samples)?;
+            let ft_text = ft.transcribe(samples)?;
             ft.unload();
-            Ok((label, base_text, ft_text))
+            drop(ft);
+            Ok((base_text, ft_text))
         })();
         match result {
-            Ok((label, base_text, ft_text)) => self.update(|m| {
+            Ok((base_text, ft_text)) => self.update(|m| {
                 m.ab.running = false;
-                m.ab.source_label = label;
+                m.ab.is_accepted = false;
                 m.ab.baseline_text = base_text;
                 m.ab.finetuned_text = ft_text;
-                m.status = "AB 对比完成".into();
+                m.status = format!("AB 对比完成：{}（请人工判断是否验收通过）", label);
             }),
             Err(e) => self.update(|m| {
                 m.ab.running = false;
@@ -1158,13 +1258,24 @@ impl Worker {
                         Some(cmd) => self.handle(cmd).await,
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(50)), if self.recorder.is_some() => {
+                _ = tokio::time::sleep(Duration::from_millis(50)), if self.recorder.is_some() || self.ab_recorder.is_some() => {
                     if let Some(rec) = &self.recorder {
                         let rms = rec.rms_db();
                         let elapsed = rec.elapsed_ms();
                         self.update(|m| {
                             m.rms_db = rms;
                             m.recording_elapsed_ms = elapsed;
+                        });
+                    } else if let Some(rec) = &self.ab_recorder {
+                        let rms = rec.rms_db();
+                        let elapsed = rec.elapsed_ms();
+                        self.update(|m| {
+                            m.rms_db = rms;
+                            m.recording_elapsed_ms = elapsed;
+                            m.status = format!(
+                                "正在录制 AB 对比样本… {:.1}s（再次点击结束并对比）",
+                                elapsed as f64 / 1000.0
+                            );
                         });
                     }
                 }
@@ -1322,6 +1433,40 @@ mod tests {
         // persisted manifest unlocks the Stage 3 -> Stage 4 gate
         let reloaded = AppModel::load(&project).unwrap();
         assert!(reloaded.manifest.stage.can_proceed());
+        handle.shutdown();
+        std::env::remove_var("SVAS_DRY_RUN");
+    }
+
+    #[test]
+    fn ab_compare_after_dry_run_export_outputs_both_models() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SVAS_DRY_RUN", "1");
+        std::env::remove_var("SVAS_DEMO_DELAY_MS");
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_verified_clips(dir.path(), 10);
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::StartTraining);
+        assert!(wait_until(&model, Duration::from_secs(30), |m| {
+            m.training.export_done || m.training.error.is_some()
+        }));
+        assert!(model.lock().unwrap().training.export_done);
+        handle.send(AppCommand::RunAb);
+        let done = wait_until(&model, Duration::from_secs(10), |m| {
+            !m.ab.running && !m.ab.baseline_text.is_empty()
+        });
+        {
+            let m = model.lock().unwrap();
+            assert!(
+                done,
+                "status={} err={:?} ab=({:?}, {:?})",
+                m.status, m.error, m.ab.baseline_text, m.ab.finetuned_text
+            );
+            assert!(m.ab.baseline_text.contains("dry-run 原版"));
+            assert!(m.ab.finetuned_text.contains("dry-run 微调"));
+            assert!(!m.ab.source_label.is_empty());
+            assert!(!m.ab.is_accepted);
+        }
         handle.shutdown();
         std::env::remove_var("SVAS_DRY_RUN");
     }
