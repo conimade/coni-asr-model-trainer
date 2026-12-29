@@ -62,7 +62,7 @@
   - **目标**：将所有 `is_verified == true && is_discarded == false` 的片段按 9:1 随机分层划分为训练集与验证集，生成标准 UTF-8 无 BOM 格式的 `train_wav.scp`、`train_text.txt`、`val_wav.scp`、`val_text.txt`。
   - **验收标准**：生成的 `.scp` 与 `.txt` 行数严格一致，路径全部为合法存在的绝对路径。
 
-- [ ] **T10：编写 Python 低内存 LoRA 微调与 ONNX 量化导出脚本（`python_worker/`）**
+- [x] **T10：编写 Python 低内存 LoRA 微调与 ONNX 量化导出脚本（`python_worker/`）**
   - **目标**：编写 `run_finetune.py`（调用 `sensevoice2jsonl` 生成 `.jsonl`，配置 `LoRA rank=8`、`batch_size=1`、`gradient_accumulation_steps=8`、`num_workers=0` 进行微调并支持 Checkpoint 断点续训）与 `export_int8_onnx.py`（合并 LoRA 权重并量化输出 `model_quant.onnx`）。
   - **验收标准**：在 16GB 纯 CPU 环境下运行 50 条样本测试集，峰值内存占用 `< 8.5GB`，顺利产出约 240MB 的 `model_quant.onnx`。
 
