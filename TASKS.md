@@ -18,7 +18,7 @@
   - **目标**：创建 Cargo 项目，配置 `native-shell`、`tokio`、`cpal`、`rubato`、`hound`、`ort`、`serde`、`serde_json` 等依赖，建立 `src/{state,audio,inference,trainer,ui}` 与 `python_worker/` 目录结构。
   - **验收标准**：`cargo check` 在 Windows MSVC 目标下零错误通过。
 
-- [ ] **T02：实现五阶段引导状态机与原子持久化（`src/state/`）**
+- [x] **T02：实现五阶段引导状态机与原子持久化（`src/state/`）**
   - **目标**：编写 `WizardStage` 枚举、`ProjectManifest` 结构体及门禁校验方法 `can_proceed()`（实现 45 分钟时长门禁与 100% 校对门禁）；实现 `project.json` 的原子写入（写 `.tmp` 后 `rename` 覆盖）。
   - **验收标准**：编写单元测试验证：时长 `2,699,999 ms` 时门禁锁定，达到 `2,700,000 ms` 时解锁；重启加载 `project.json` 状态完整恢复。
 
