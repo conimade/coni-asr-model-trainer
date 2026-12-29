@@ -15,6 +15,65 @@ use super::text_clean::{clean_transcript, parse_tokens_file};
 
 pub type InferenceEngine = SenseVoiceEngine;
 
+/// Locate `onnxruntime.dll` (downloaded by `scripts/fetch_models.ps1`) and
+/// point `ort`'s dynamic loader at it before any ONNX session is created.
+/// Respects an explicit `ORT_DYLIB_PATH` if already set.
+pub fn configure_ort_runtime(project_dir: &Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return None;
+    }
+    let mut candidates = vec![
+        project_dir
+            .join("models")
+            .join("onnxruntime")
+            .join("onnxruntime.dll"),
+        project_dir.join("models").join("onnxruntime.dll"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("onnxruntime.dll"));
+            candidates.push(
+                dir.join("models")
+                    .join("onnxruntime")
+                    .join("onnxruntime.dll"),
+            );
+            if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(
+                    parent
+                        .join("models")
+                        .join("onnxruntime")
+                        .join("onnxruntime.dll"),
+                );
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(
+            cwd.join("models")
+                .join("onnxruntime")
+                .join("onnxruntime.dll"),
+        );
+        candidates.push(
+            cwd.join("project")
+                .join("models")
+                .join("onnxruntime")
+                .join("onnxruntime.dll"),
+        );
+    }
+    let found = candidates.into_iter().find(|p| p.exists())?;
+    std::env::set_var("ORT_DYLIB_PATH", &found);
+    if let Some(dir) = found.parent() {
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+    Some(found)
+}
+
 #[derive(Debug, Clone)]
 pub struct SenseVoiceConfig {
     /// 0 = auto (SenseVoice language id mapping is model-defined).

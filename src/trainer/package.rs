@@ -154,32 +154,39 @@ pub fn export_model_package(project_dir: &Path, out_dir: &Path) -> Result<Packag
         }
     }
 
-    // ---- am.mvn ----
+    // ---- am.mvn (optional) ----
+    // The official sherpa-onnx SenseVoiceSmall bundle does not ship am.mvn;
+    // FunASR-style exports do. Include it when present, otherwise skip it.
     let out_mvn = out_dir.join("am.mvn");
     let mvn_src = find_aux(project_dir, &base_dir, "am.mvn");
-    match mvn_src {
+    let has_mvn = match mvn_src {
         Some(src) if src != out_mvn => {
             copy_atomic(&src, &out_mvn)?;
+            true
         }
-        Some(_) => {}
+        Some(_) => true,
         None if dry_run => {
             write_text_atomic(
                 &out_mvn,
                 "<Nnet> 80 80\n<AddShift> 80 80\n<Rescale> 80 80\n",
             )?;
+            true
         }
-        None => {
-            return Err(anyhow!(
-                "缺少 am.mvn（应位于 {}），无法构建可用推理包",
-                base_dir.join("am.mvn").display()
-            ));
-        }
+        None => false,
+    };
+    if !has_mvn && out_mvn.exists() {
+        // Stale am.mvn from a previous export into the same directory.
+        let _ = std::fs::remove_file(&out_mvn);
     }
 
-    // ---- integrity check of the three inference files ----
+    // ---- integrity check of the delivered inference files ----
     let mut files = Vec::new();
     let mut total = 0u64;
-    for name in ["model_quant.onnx", "tokens.txt", "am.mvn"] {
+    let mut required_files = vec!["model_quant.onnx", "tokens.txt"];
+    if has_mvn {
+        required_files.push("am.mvn");
+    }
+    for name in required_files {
         let p = out_dir.join(name);
         if !p.exists() {
             return Err(anyhow!("打包校验失败：缺少 {}", p.display()));
@@ -222,7 +229,9 @@ pub fn export_model_package(project_dir: &Path, out_dir: &Path) -> Result<Packag
     readme.push_str("\n推理文件清单：\n");
     readme.push_str("  - model_quant.onnx : 合并 LoRA 并动态 INT8 量化后的 SenseVoiceSmall ONNX 模型\n");
     readme.push_str("  - tokens.txt       : 模型词表（与模型配套）\n");
-    readme.push_str("  - am.mvn           : 前端特征归一化参数（与模型配套）\n");
+    if has_mvn {
+        readme.push_str("  - am.mvn           : 前端特征归一化参数（与模型配套）\n");
+    }
     readme.push_str("\n调用说明（sherpa-onnx 离线 SenseVoice）：\n");
     readme.push_str("  sherpa-onnx-offline \\\n");
     readme.push_str("    --sense-voice-model=model_quant.onnx \\\n");
@@ -242,7 +251,12 @@ pub fn export_model_package(project_dir: &Path, out_dir: &Path) -> Result<Packag
     readme.push_str("  输入 x[1, T, 560] (Fbank+LFR 特征), x_length[1] (int32),\n");
     readme.push_str("       language[1] (int32, 0=auto), text_norm[1] (int32, 0=默认)\n");
     readme.push_str("  输出 logits[1, T', vocab] (f32)，使用贪心解码并过滤空白与 <|zh|>/<|NEUTRAL|> 控制标签。\n");
-    readme.push_str("  Fbank 需使用 am.mvn 中的 CMVN 均值/方差做归一化，采样率固定 16000Hz 单声道。\n");
+    readme.push_str("  采样率固定 16000Hz 单声道。\n");
+    if has_mvn {
+        readme.push_str("  Fbank 使用 am.mvn 中的 CMVN 均值/方差做归一化。\n");
+    } else {
+        readme.push_str("  本包不含 am.mvn（官方 sherpa-onnx SenseVoice ONNX 自带前端归一化，无需外部 CMVN）。\n");
+    }
 
     let out_readme = out_dir.join("README_DEPLOY.txt");
     let (readme_size, readme_md5) = write_text_atomic(&out_readme, &readme)?;
@@ -254,12 +268,15 @@ pub fn export_model_package(project_dir: &Path, out_dir: &Path) -> Result<Packag
     });
 
     // Final existence check of the full package.
-    for required in [
+    let mut final_required = vec![
         "model_quant.onnx",
         "tokens.txt",
-        "am.mvn",
         "README_DEPLOY.txt",
-    ] {
+    ];
+    if has_mvn {
+        final_required.push("am.mvn");
+    }
+    for required in final_required {
         if !out_dir.join(required).exists() {
             return Err(anyhow!("打包校验失败：最终缺少 {required}"));
         }
@@ -507,16 +524,24 @@ mod tests {
     }
 
     #[test]
-    fn real_model_without_tokens_or_mvn_is_an_error() {
+    fn real_model_without_tokens_is_an_error_but_missing_mvn_is_allowed() {
         let (_d, project) = make_export_project(false);
         std::fs::remove_file(project.join("models").join("sensevoice-small").join("tokens.txt"))
             .unwrap();
         let err = export_model_package(&project, &project.join("deliverable")).unwrap_err();
         assert!(err.to_string().contains("tokens.txt"));
+
+        // Official sherpa-onnx bundle has no am.mvn: package still succeeds
+        // and README documents it instead of requiring the file.
         let (_d2, project2) = make_export_project(false);
         std::fs::remove_file(project2.join("models").join("sensevoice-small").join("am.mvn"))
             .unwrap();
-        let err2 = export_model_package(&project2, &project2.join("deliverable")).unwrap_err();
-        assert!(err2.to_string().contains("am.mvn"));
+        let out2 = project2.join("deliverable");
+        let summary = export_model_package(&project2, &out2).unwrap();
+        assert_eq!(summary.files.len(), 3);
+        assert!(!out2.join("am.mvn").exists());
+        assert!(out2.join("README_DEPLOY.txt").exists());
+        let readme = std::fs::read_to_string(out2.join("README_DEPLOY.txt")).unwrap();
+        assert!(readme.contains("不含 am.mvn"));
     }
 }

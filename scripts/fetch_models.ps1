@@ -45,6 +45,8 @@ param(
     [switch]$NoProxy,
     [switch]$Force,
     [switch]$SkipVad,
+    [switch]$SkipOrt,
+    [string]$OrtVersion = "1.22.0",
     [switch]$FetchRuntime,
     [string]$PythonVersion = "3.11.9"
 )
@@ -144,8 +146,18 @@ function Invoke-Download([string]$url, [string]$dest, [string]$label) {
             )
             if ($effectiveProxy) { $a += "--all-proxy=$effectiveProxy" }
             $a += $url
-            & aria2c @a
-            if ($LASTEXITCODE -ne 0) { throw "aria2c failed with exit code $LASTEXITCODE for $url" }
+            # aria2 exit codes like 5 (connection too slow / reset) are
+            # recoverable: reconnect and resume from the .aria2 control file.
+            $maxAttempts = 8
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                & aria2c @a
+                if ($LASTEXITCODE -eq 0) { break }
+                if ($attempt -eq $maxAttempts) {
+                    throw "aria2c failed with exit code $LASTEXITCODE after $maxAttempts attempts for $url (progress kept in $control)"
+                }
+                Write-Host "==> aria2c interrupted (exit $LASTEXITCODE), resuming (attempt $($attempt + 1)/$maxAttempts)…" -ForegroundColor Yellow
+                Start-Sleep -Seconds 3
+            }
         }
         "curl" {
             $c = @("-L", "--fail", "--retry", "10", "--retry-delay", "3", "--speed-limit", "10240", "--speed-time", "30", "-C", "-", "--progress-bar")
@@ -168,7 +180,8 @@ function Invoke-Download([string]$url, [string]$dest, [string]$label) {
 }
 
 # ---- SenseVoiceSmall bundle ---------------------------------------------
-$needBundle = $Force -or -not (Test-Path (Join-Path $svDir "model_quant.onnx")) -or -not (Test-Path (Join-Path $svDir "tokens.txt")) -or -not (Test-Path (Join-Path $svDir "am.mvn"))
+$hasModel = (Test-Path (Join-Path $svDir "model_quant.onnx")) -or (Test-Path (Join-Path $svDir "model.int8.onnx")) -or (Test-Path (Join-Path $svDir "model.onnx"))
+$needBundle = $Force -or -not $hasModel -or -not (Test-Path (Join-Path $svDir "tokens.txt"))
 if ($needBundle) {
     $archivePath = Join-Path $dlDir $SenseVoiceArchive
     Invoke-Download "$BaseUrl/$SenseVoiceArchive" $archivePath "SenseVoiceSmall bundle"
@@ -180,12 +193,28 @@ if ($needBundle) {
         # tar.exe ships with Windows 10/11 and handles .tar.bz2 natively.
         & tar.exe -xf $archivePath -C $tmpRoot
         if ($LASTEXITCODE -ne 0) { throw "tar extraction failed ($LASTEXITCODE)" }
-        $extracted = Get-ChildItem $tmpRoot -Directory | Where-Object { Test-Path (Join-Path $_.FullName "model_quant.onnx") } | Select-Object -First 1
-        if (-not $extracted) { throw "model_quant.onnx not found inside archive" }
-        foreach ($name in "model_quant.onnx", "tokens.txt", "am.mvn") {
+        $extracted = Get-ChildItem $tmpRoot -Directory | Where-Object {
+            (Test-Path (Join-Path $_.FullName "tokens.txt")) -and (
+                (Test-Path (Join-Path $_.FullName "model.int8.onnx")) -or
+                (Test-Path (Join-Path $_.FullName "model_quant.onnx")) -or
+                (Test-Path (Join-Path $_.FullName "model.onnx"))
+            )
+        } | Select-Object -First 1
+        if (-not $extracted) { throw "no SenseVoice model (model.int8.onnx / model_quant.onnx / model.onnx) found inside archive" }
+        # The official sherpa-onnx bundle ships tokens.txt + model.int8.onnx +
+        # model.onnx; am.mvn is optional (engine falls back to identity CMVN).
+        foreach ($name in "model_quant.onnx", "model.int8.onnx", "model.onnx", "tokens.txt", "am.mvn") {
             $src = Join-Path $extracted.FullName $name
-            if (-not (Test-Path $src)) { throw "missing $name in extracted bundle" }
-            Copy-Item $src (Join-Path $svDir $name) -Force
+            if (Test-Path $src) {
+                Copy-Item $src (Join-Path $svDir $name) -Force
+            }
+        }
+        # Keep upstream language test wavs for real-model acceptance checks.
+        $testWavs = Join-Path $extracted.FullName "test_wavs"
+        if (Test-Path $testWavs) {
+            $destWavs = Join-Path $modelsDir "test_wavs"
+            New-Item -ItemType Directory -Force $destWavs | Out-Null
+            Copy-Item (Join-Path $testWavs "*.wav") $destWavs -Force
         }
         Write-Host "SenseVoiceSmall bundle installed to $svDir" -ForegroundColor Green
     } finally {
@@ -201,6 +230,34 @@ if (-not $SkipVad) {
     Invoke-Download $VadUrl $vadDest "Silero VAD"
     if (Test-Path $vadDest) {
         Write-Host "Silero VAD installed: $vadDest" -ForegroundColor Green
+    }
+}
+
+# ---- ONNX Runtime DLL (required by the Rust ort loader) ------------------
+if (-not $SkipOrt) {
+    $ortDir = Join-Path $modelsDir "onnxruntime"
+    $ortDll = Join-Path $ortDir "onnxruntime.dll"
+    if ((Test-Path $ortDll) -and -not $Force) {
+        Write-Host "ONNX Runtime already present: $ortDll" -ForegroundColor DarkGray
+    } else {
+        $ortZipName = "onnxruntime-win-x64-$OrtVersion.zip"
+        $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$OrtVersion/$ortZipName"
+        $ortZip = Join-Path $dlDir $ortZipName
+        Invoke-Download $ortUrl $ortZip "ONNX Runtime $OrtVersion (win-x64)"
+        $ortTmp = Join-Path $dlDir ("ort_extract_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force $ortTmp | Out-Null
+        try {
+            Expand-Archive -Path $ortZip -DestinationPath $ortTmp -Force
+            $inner = Get-ChildItem $ortTmp -Directory | Select-Object -First 1
+            if (-not $inner) { throw "onnxruntime archive has no top-level directory" }
+            $dll = Join-Path $inner.FullName "lib\onnxruntime.dll"
+            if (-not (Test-Path $dll)) { throw "onnxruntime.dll not found in $($inner.FullName)\lib" }
+            New-Item -ItemType Directory -Force $ortDir | Out-Null
+            Copy-Item $dll $ortDll -Force
+            Write-Host "ONNX Runtime installed: $ortDll" -ForegroundColor Green
+        } finally {
+            if (Test-Path $ortTmp) { Remove-Item -Recurse -Force $ortTmp }
+        }
     }
 }
 

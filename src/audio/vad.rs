@@ -113,8 +113,15 @@ impl VadEngine {
         let session = self.session.as_mut().unwrap();
         let frames = samples.len().div_ceil(FRAME_SAMPLES).max(1);
         let mut probs = Vec::with_capacity(frames);
+        // Silero VAD v5/v6 ONNX expects an effective window of
+        // 512 new samples + 64 samples of left context (= 576) at 16 kHz.
+        // Feeding only 512 samples makes the model return near-zero speech
+        // probabilities on clear speech.
+        const CONTEXT_SAMPLES: usize = 64;
+        const INPUT_SAMPLES: usize = FRAME_SAMPLES + CONTEXT_SAMPLES;
         // state shape [2, 1, 128], flattened
         let mut state = vec![0f32; 2 * 1 * 128];
+        let mut context = vec![0f32; CONTEXT_SAMPLES];
 
         let input_names: Vec<String> = session
             .inputs
@@ -131,13 +138,21 @@ impl VadEngine {
                 let end = (start + FRAME_SAMPLES).min(samples.len());
                 frame[..end - start].copy_from_slice(&samples[start..end]);
             }
-            let input_tensor = ort::value::Tensor::from_array(([1usize, FRAME_SAMPLES], frame))
+            // Input window = [previous 64 samples context | current 512 samples].
+            let mut window = Vec::with_capacity(INPUT_SAMPLES);
+            window.extend_from_slice(&context);
+            window.extend_from_slice(&frame);
+            // Next context = the last 64 samples of this new window.
+            context.copy_from_slice(&window[INPUT_SAMPLES - CONTEXT_SAMPLES..]);
+
+            let input_tensor = ort::value::Tensor::from_array(([1usize, INPUT_SAMPLES], window))
                 .context("vad input tensor")?;
             let state_tensor =
                 ort::value::Tensor::from_array((state_shape, state.clone()))
                     .context("vad state tensor")?;
 
             let outputs = if has_sr {
+                // Matches the C++ reference: 1-D int64 tensor with shape [1].
                 let sr = ort::value::Tensor::from_array(([1usize], vec![TARGET_SAMPLE_RATE as i64]))
                     .context("vad sr tensor")?;
                 session

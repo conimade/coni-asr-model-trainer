@@ -37,6 +37,43 @@ function Write-Step([string]$msg) {
     Write-Host "==> $msg" -ForegroundColor Cyan
 }
 
+$script:EffectiveProxy = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } elseif ($env:HTTP_PROXY) { $env:HTTP_PROXY } elseif ($env:ALL_PROXY) { $env:ALL_PROXY } else { "" }
+
+# Resumable, progress-showing download: aria2c > curl.exe > Invoke-WebRequest.
+function Invoke-Download([string]$url, [string]$dest) {
+    if (Test-Path $dest) { return }
+    $dir = Split-Path -Parent $dest
+    $name = Split-Path -Leaf $dest
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    if (Get-Command aria2c -ErrorAction SilentlyContinue) {
+        $a = @(
+            "--continue=true", "--allow-overwrite=true", "--auto-file-renaming=false",
+            "--split=8", "--max-connection-per-server=8", "--min-split-size=1M",
+            "--max-tries=0", "--retry-wait=2", "--connect-timeout=15", "--timeout=30",
+            "--lowest-speed-limit=5K", "--file-allocation=none",
+            "--summary-interval=1", "--console-log-level=notice",
+            "--dir=$dir", "--out=$name"
+        )
+        if ($script:EffectiveProxy) { $a += "--all-proxy=$($script:EffectiveProxy)" }
+        $a += $url
+        & aria2c @a
+        if ($LASTEXITCODE -ne 0) { throw "aria2c failed ($LASTEXITCODE) downloading $url" }
+    } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        $c = @("-L", "--fail", "--retry", "10", "--retry-delay", "3", "-C", "-", "--progress-bar")
+        if ($script:EffectiveProxy) { $c += @("-x", $script:EffectiveProxy) }
+        $c += @("-o", $dest, $url)
+        & curl.exe @c
+        if ($LASTEXITCODE -ne 0) { throw "curl failed ($LASTEXITCODE) downloading $url" }
+    } else {
+        $old = $ProgressPreference
+        $ProgressPreference = 'Continue'
+        try {
+            if ($script:EffectiveProxy) { Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $script:EffectiveProxy }
+            else { Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing }
+        } finally { $ProgressPreference = $old }
+    }
+}
+
 $RuntimeDir = [System.IO.Path]::GetFullPath($RuntimeDir)
 $WorkerDir = [System.IO.Path]::GetFullPath($WorkerDir)
 $requirements = Join-Path $WorkerDir "requirements.txt"
@@ -68,10 +105,7 @@ if ($rebuild) {
     $zipPath = Join-Path $tmpRoot $zipName
     try {
         Write-Step "Downloading $downloadUrl"
-        $oldProgress = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
-        $ProgressPreference = $oldProgress
+        Invoke-Download $downloadUrl $zipPath
 
         if (Test-Path $RuntimeDir) {
             Remove-Item -Recurse -Force $RuntimeDir
@@ -118,10 +152,7 @@ if ($rebuild) {
     Write-Step "Installing pip"
     $getPip = Join-Path $env:TEMP "sv_get-pip.py"
     try {
-        $oldProgress = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPip -UseBasicParsing
-        $ProgressPreference = $oldProgress
+        Invoke-Download "https://bootstrap.pypa.io/get-pip.py" $getPip
         & $py $getPip --no-warn-script-location
         if ($LASTEXITCODE -ne 0) { throw "get-pip.py failed with exit code $LASTEXITCODE" }
     } finally {

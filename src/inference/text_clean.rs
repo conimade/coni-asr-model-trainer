@@ -96,21 +96,23 @@ pub fn parse_tokens_file(content: &str) -> Vec<String> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        // token may itself be a space (`▁ 123`), so split from the right for token-first format
-        let mut parts = line.split_whitespace();
-        let first = match parts.next() {
-            Some(p) => p,
-            None => continue,
-        };
-        if let Ok(id) = first.parse::<usize>() {
-            // id-first: remainder is token (may be empty for blank)
-            let rest: Vec<&str> = parts.collect();
-            let token = rest.join(" ");
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let last_id = parts.last().and_then(|p| p.parse::<usize>().ok());
+        let first_id = parts[0].parse::<usize>().ok();
+        if let Some(id) = last_id {
+            // Token-first (`▁the 3`, `0 9690`): the numeric token "0" must NOT
+            // be mistaken for an id-first line, otherwise ids 0..9 get
+            // overwritten with unrelated token ids (e.g. "the" id 3 becomes
+            // "9693").
+            let token = parts[..parts.len() - 1].join(" ");
             entries.push((id, token));
-        } else if let Some(id_str) = parts.next() {
-            if let Ok(id) = id_str.parse::<usize>() {
-                entries.push((id, first.to_string()));
-            }
+        } else if let Some(id) = first_id {
+            // Id-first (`3 ▁the`): token is non-numeric so last_id is None.
+            let token = parts[1..].join(" ");
+            entries.push((id, token));
         }
     }
     let max_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
@@ -160,5 +162,23 @@ mod tests {
         let content2 = "0 <blank>\n1 <unk>\n2 你好\n3 world\n";
         let toks2 = parse_tokens_file(content2);
         assert_eq!(toks2, vec!["<blank>", "<unk>", "你好", "world"]);
+    }
+
+    #[test]
+    fn parses_numeric_tokens_without_confusing_them_for_ids() {
+        // Real sherpa-onnx tokens.txt contains digit tokens like `0 9690`;
+        // a naive "first field is numeric => id-first" parser overwrote ids
+        // 0..9 and turned English `the` (id 3) into "9693".
+        let mut content = String::from("<unk> 0\n<s> 1\n</s> 2\n▁the 3\ns 4\n");
+        for i in 0..10 {
+            content.push_str(&format!("{i} {}\n", 9690 + i));
+        }
+        let toks = parse_tokens_file(&content);
+        assert_eq!(toks[0], "<unk>");
+        assert_eq!(toks[3], "▁the");
+        assert_eq!(toks[4], "s");
+        assert_eq!(toks[9690], "0");
+        assert_eq!(toks[9693], "3");
+        assert_eq!(toks[9699], "9");
     }
 }

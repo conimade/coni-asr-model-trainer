@@ -209,6 +209,9 @@ pub fn run_app() -> Result<()> {
                 .join("project")
         });
 
+    // Make onnxruntime.dll discoverable before any ONNX session is created.
+    let _ = crate::inference::configure_ort_runtime(&project_dir);
+
     let model = AppModel::load(&project_dir).map_err(|e| anyhow!(e))?;
     let model = Arc::new(Mutex::new(model));
     let backend = super::backend::BackendHandle::spawn(project_dir.clone(), model.clone())
