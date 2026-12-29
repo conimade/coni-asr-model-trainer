@@ -54,6 +54,7 @@ pub enum UiAction {
     DebugSkip,
     // Stage 1
     ToggleRecord,
+    ToggleRecordMode,
     ReRecord,
     NextPrompt,
     ImportFile,
@@ -261,6 +262,9 @@ pub fn run_app() -> Result<()> {
             return Err(anyhow!("CreateWindowExW failed"));
         }
         (*runtime_ptr).hwnd = hwnd;
+        if let Some(b) = &(*runtime_ptr).backend {
+            b.set_hwnd(hwnd as isize);
+        }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetTimer(hwnd, TIMER_REPAINT, 50, None);

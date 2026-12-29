@@ -68,6 +68,8 @@ impl BackendHandle {
                 vad: None,
                 engine: None,
                 training: None,
+                recording_source: ClipSource::PromptRead,
+                recording_prompt: String::new(),
             };
             worker.run(rx).await;
         });
@@ -102,6 +104,8 @@ pub struct Worker {
     vad: Option<VadEngine>,
     engine: Option<SenseVoiceEngine>,
     training: Option<TrainingProcess>,
+    recording_source: ClipSource,
+    recording_prompt: String,
 }
 
 /// Locate SenseVoice model files inside `<project_dir>/models/sensevoice-small/`.
@@ -256,13 +260,12 @@ impl Worker {
         match Recorder::start() {
             Ok(rec) => {
                 self.recorder = Some(rec);
+                self.recording_source = source;
+                self.recording_prompt = text.clone();
                 self.update(|m| {
                     m.is_recording = true;
                     m.recording_elapsed_ms = 0;
                     m.rms_db = -90.0;
-                    if source == ClipSource::FreeRecord {
-                        m.prompt_text = text.clone();
-                    }
                     m.error = None;
                     m.status = match source {
                         ClipSource::FreeRecord => "正在自由录音…再按空格结束".into(),
@@ -295,28 +298,8 @@ impl Worker {
             }
         };
 
-        let (prompt, source) = {
-            let m = self.model.lock().unwrap();
-            let source = if m.prompt_text.is_empty() || m.last_record_ok == Some(false) {
-                ClipSource::PromptRead
-            } else {
-                ClipSource::PromptRead
-            };
-            let _ = source;
-            (m.prompt_text.clone(), ClipSource::PromptRead)
-        };
-        // The worker records the intended source in the model before starting;
-        // FreeRecord is tracked through last_record_ok=false sentinel set by controller.
-        let intended_source = {
-            let m = self.model.lock().unwrap();
-            if m.prompt_text.starts_with("[FREE]") {
-                ClipSource::FreeRecord
-            } else {
-                ClipSource::PromptRead
-            }
-        };
-        let source = intended_source;
-        let prompt = prompt.strip_prefix("[FREE]").unwrap_or(&prompt).to_string();
+        let source = self.recording_source;
+        let prompt = self.recording_prompt.clone();
 
         if audio.samples_16k.is_empty() || audio.duration_ms < 300 {
             self.update(|m| {
@@ -402,12 +385,20 @@ impl Worker {
         }
         let wav_dir = self.project_dir.join("wavs");
         std::fs::create_dir_all(&wav_dir).ok();
-        // Assign clip ids sequentially under model lock to avoid duplicates.
+        // Assign clip ids sequentially under a single lock so every clip of this
+        // batch gets a unique id (next_clip_id only sees already-committed clips).
         let mut ids = Vec::new();
         {
-            let mut m = self.model.lock().unwrap();
-            for _ in 0..clips.len() {
-                ids.push(m.manifest.next_clip_id());
+            let m = self.model.lock().unwrap();
+            let base = m
+                .manifest
+                .clips
+                .iter()
+                .filter_map(|c| c.id.strip_prefix("clip_").and_then(|n| n.parse::<u32>().ok()))
+                .max()
+                .unwrap_or(0);
+            for i in 1..=clips.len() as u32 {
+                ids.push(format!("clip_{:04}", base + i));
             }
         }
         // Write files with those ids.
@@ -710,4 +701,85 @@ impl Worker {
 #[allow(dead_code)]
 fn _refs() {
     let _ = export_dataset;
+    let _ = export_clips_to_wavs;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_until<F: Fn(&AppModel) -> bool>(model: &Arc<Mutex<AppModel>>, timeout: Duration, f: F) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if f(&model.lock().unwrap()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        false
+    }
+
+    #[test]
+    fn import_demo_audio_end_to_end_updates_progress_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::ImportDemoAudio);
+        let done = wait_until(&model, Duration::from_secs(20), |m| {
+            !m.import_running
+                && m.manifest.clips.len() == 4
+                && m.status.contains("演示音频导入完成")
+        });
+        {
+            let m = model.lock().unwrap();
+            assert!(done, "status={} error={:?} clips={}", m.status, m.error, m.manifest.clips.len());
+            let speech = m.manifest.retained_speech_ms();
+            assert!(
+                (speech as i64 - 18_500).abs() <= 600,
+                "speech_ms={speech}"
+            );
+            assert!(m.manifest.clips.iter().all(|c| !c.is_verified));
+            for c in &m.manifest.clips {
+                assert!(project.join(&c.wav_rel_path).exists());
+                let reader = hound::WavReader::open(project.join(&c.wav_rel_path)).unwrap();
+                let spec = reader.spec();
+                assert_eq!((spec.sample_rate, spec.channels, spec.bits_per_sample), (16_000, 1, 16));
+            }
+        }
+        // persisted state reloads
+        let reloaded = AppModel::load(&project).unwrap();
+        assert_eq!(reloaded.manifest.clips.len(), 4);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn draft_pending_falls_back_without_model_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let model = Arc::new(Mutex::new(AppModel::load(&project).unwrap()));
+        let handle = BackendHandle::spawn(project.clone(), model.clone()).unwrap();
+        handle.send(AppCommand::ImportDemoAudio);
+        assert!(wait_until(&model, Duration::from_secs(20), |m| {
+            m.manifest.clips.len() == 4 && m.status.contains("演示音频导入完成")
+        }));
+        handle.send(AppCommand::DraftPendingClips);
+        let drafted = wait_until(&model, Duration::from_secs(10), |m| {
+            m.manifest.clips.iter().all(|c| !c.text.is_empty())
+        });
+        {
+            let m = model.lock().unwrap();
+            assert!(
+                drafted,
+                "status={} error={:?} texts={:?}",
+                m.status,
+                m.error,
+                m.manifest.clips.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert!(m.manifest.clips.iter().any(|c| c.text.contains("占位初稿") || c.text.contains("手动")));
+        }
+        handle.shutdown();
+    }
 }

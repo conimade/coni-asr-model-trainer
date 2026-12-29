@@ -68,6 +68,8 @@ pub struct AppModel {
     pub rms_db: f32,
     pub import_running: bool,
     pub last_record_ok: Option<bool>,
+    /// false = teleprompter reading (prompt+verified), true = free-form recording.
+    pub free_record_mode: bool,
 
     // Stage 2
     pub selected_clip: Option<String>,
@@ -102,6 +104,7 @@ impl AppModel {
             rms_db: -90.0,
             import_running: false,
             last_record_ok: None,
+            free_record_mode: false,
             selected_clip: None,
             only_unverified: true,
             edit_text: String::new(),
