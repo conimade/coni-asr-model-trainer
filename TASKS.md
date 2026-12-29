@@ -58,7 +58,7 @@
 
 ## 阶段四：Stage 3 低负载 LoRA 微调与 INT8 量化导出闭环
 
-- [ ] **T09：实现训练集/验证集清单生成器（`src/trainer/dataset_export.rs`）**
+- [x] **T09：实现训练集/验证集清单生成器（`src/trainer/dataset_export.rs`）**
   - **目标**：将所有 `is_verified == true && is_discarded == false` 的片段按 9:1 随机分层划分为训练集与验证集，生成标准 UTF-8 无 BOM 格式的 `train_wav.scp`、`train_text.txt`、`val_wav.scp`、`val_text.txt`。
   - **验收标准**：生成的 `.scp` 与 `.txt` 行数严格一致，路径全部为合法存在的绝对路径。
 
