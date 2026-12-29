@@ -70,7 +70,7 @@
   - **目标**：在启动训练前强制调用 `InferenceEngine::unload()`；通过 `tokio::process::Command` 注入 `OMP_NUM_THREADS=4` 拉起 `run_finetune.py`，异步按行读取输出解析 `Epoch`、`Step`、`Loss` 推送给 UI；支持「安全暂停/终止」强杀子进程回收内存。
   - **验收标准**：点击「安全停止」后 2 秒内 Python 子进程完全退出，任务管理器确认内存立即释放，系统保持流畅不卡顿。
 
-- [ ] **T12：构建 Stage 3 低负载训练监控界面（`src/ui/view_stage3.rs`）**
+- [x] **T12：构建 Stage 3 低负载训练监控界面（`src/ui/view_stage3.rs`）**
   - **目标**：在 NSH 中展示预设的“16GB 纯 CPU 安全模式”参数卡片、训练轮数选择（默认 3 轮）、实时 Epoch/Step 双进度条、Loss 数值滚动日志，以及「开始训练 / 安全暂停 / 完成后自动休眠」控制项。
   - **验收标准**：训练期间界面实时刷新进度与 Loss，训练完成后自动触发 `export_int8_onnx.py` 并解锁进入 Stage 4。
 

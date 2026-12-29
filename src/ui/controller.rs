@@ -146,6 +146,21 @@ pub fn dispatch(rt: &mut AppRuntime, action: UiAction) {
             send(rt, AppCommand::ToggleAutoSleep);
             return;
         }
+        UiAction::SetEpochs(n) => {
+            let n = n.clamp(1, 20);
+            if m.training.running {
+                m.status = "训练进行中，无法修改训练轮数".into();
+            } else {
+                m.manifest.train_config.num_train_epochs = n;
+                m.training.total_epochs = n;
+                match &mut m.manifest.stage {
+                    WizardStage::FineTuning { total_epochs, .. } => *total_epochs = n,
+                    _ => {}
+                }
+                let _ = m.save();
+                m.status = format!("已选择训练 {n} 轮");
+            }
+        }
         UiAction::RunAbOnValidation => {
             drop(m);
             send(rt, AppCommand::RunAb);

@@ -70,6 +70,7 @@ pub enum UiAction {
     StartTraining,
     StopTraining,
     ToggleAutoSleep,
+    SetEpochs(u32),
     // Stage 4
     AcceptAb,
     RunAbOnValidation,
