@@ -86,7 +86,7 @@
   - **目标**：用户选择输出目录后，自动打包复制 `model_quant.onnx`、`tokens.txt`、`am.mvn` 及离线调用说明 `README_DEPLOY.txt`，执行 MD5/大小完整性校验后弹出成功提示并打开文件夹。
   - **验收标准**：导出的目录包含完整推理所需文件，可直接被 `sherpa-onnx` 或原版 ONNX 推理接口正常加载识别。
 
-- [ ] **T15：打包绿色免安装 Python 嵌入式训练运行时**
+- [x] **T15：打包绿色免安装 Python 嵌入式训练运行时**
   - **目标**：基于 Windows Embeddable Python 构建精简版 `python_worker/` 目录（仅保留 `funasr`、`ms-swift`、`torch` CPU版、`onnxruntime` 等必要依赖），使 Rust 主程序通过相对路径直接调用，无需用户手动配置环境。
   - **验收标准**：在未安装全局 Python 的纯净测试目录中双击主程序 `.exe`，完整走通从录音到训练导出的全流程。
 
