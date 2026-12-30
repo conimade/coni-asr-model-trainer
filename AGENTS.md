@@ -2,6 +2,11 @@
 
 本文件是所有 AI Coding Agents（OpenCode / Claude Code / Cursor 等）在本仓库工作的**最高优先级行为准则**。在编写、修改或删除任何代码、配置与脚本前，必须严格遵守以下条款。
 
+## Build & Toolchain Rules
+- **Cargo Wrapper (`mbx`)**: 本环境已配置 `mr-boxington` (`mbx`) 全局编译缓存垫片。`Get-Command cargo` 解析到 `mbx` 的 shim 路径属于**正常预期行为**，严禁将其视为损坏环境，也不要修改构建脚本去硬编码绕过它（如强行替换为 `~/.cargo/bin/cargo.exe`）。
+- 仅当直接执行 `cargo --version` 返回非零退出码时，才允许回退使用 `$HOME\.cargo\bin\cargo.exe`。
+
+
 
 ## Windows Shell Rules
 - Current OS is Windows , You can use ( `pwsh.exe`), if failed, then `powershell.exe`. Never generate Linux/POSIX commands (`grep`, `sed`, `awk`, `cat`, `head`, `tail`, `ls -la`, `rm -rf`, `export`, `which`).
@@ -56,8 +61,8 @@
 在修改任何代码前，必须按顺序检查以下项目文档（若文件存在）：
 1. **需求与架构设计**：阅读 `[./docs/PRD.md ./docs/TECH_SPEC.md 或 ./README.md]`，确认业务边界与核心架构，将其作为唯一真实来源（Source of Truth）。
 2. **开发与安全宪章**：阅读本文件（`./AGENTS.md`），确认数据安全红线与技术栈约束。
-3. **原子化任务清单**：
-   - 阅读 `[./TASKS.md]`，每次**仅领取 1 个未完成的 `[ ]` 任务**。完成编码并验证通过后，将其标记为 `[x]`（或按项目约定归档），git commit, 再进入下一个任务。
+3. **原子化任务清单**： 
+   - 阅读 ./TASKS.md，每次仅领取 1 个未完成的 [ ] 任务。完成编码并验证通过后，将其标记为 [x]，执行 git commit，再进入下一个任务。已经完成的任务移动到 archives 里面，然后从 TASKS.md 里面删除。
    - 在修复代码库中的问题后，阅读根目录下的 **[`PROBLEMS_REPORTS_SPEC.md`](./PROBLEMS_REPORTS_SPEC.md)**, 标准化地记录问题分析与修复过程。所有修复的问题都必须在 `problems/` 目录下生成对应的分析报告，以便于知识沉淀、代码审查和后续回溯。
 
 ---
